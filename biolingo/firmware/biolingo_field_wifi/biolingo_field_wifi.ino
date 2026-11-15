@@ -27,6 +27,11 @@
  * session tail is never lost to a power-off before the 5-minute boundary).
  *
  * Chunks buffer in a PSRAM queue for store-and-forward if the link drops.
+ *
+ * DIY port (branch feature/diy-devkit-v1): adapted for a self-built sensor on
+ * an ESP32 DevKit V1 (ESP32-WROOM-32, NO PSRAM). AD8232 OUTPUT -> RC low-pass
+ * (10 kOhm / 1 uF, ~16 Hz) -> GPIO34; SSD1306 OLED on SDA21/SCL22 @ 0x3C;
+ * powered from the 3V3 pin. Changes vs. the v22 firmware are marked "DIY:".
  * ==================================================================
  */
 
@@ -46,7 +51,11 @@
 const char* ssid     = WIFI_SSID;
 const char* password = WIFI_PASS;
 
-#define SERVER_HOST "188.245.247.156"   // biolingo web host (hpk.biolingo.org)
+// DIY: upload to the server running on my laptop instead of hpk.biolingo.org.
+// Replace the placeholder with the laptop's LAN IP (e.g. from `ipconfig`),
+// and make sure the server listens on SERVER_PORT. Original value was
+// "188.245.247.156" (hpk.biolingo.org).
+#define SERVER_HOST "LAPTOP_LAN_IP_HERE"
 #define SERVER_PORT 8080
 #define UPLOAD_PATH "/upload"
 #define STATUS_PATH "/api/heartbeat"
@@ -60,7 +69,8 @@ const char* password = WIFI_PASS;
 //   NODE_NUM 1..99 -> fixed name "biolingo-field-01" etc. If you use this you
 //                  MUST change the number on every board before uploading, or
 //                  they all report as the same device and overwrite each other.
-#define NODE_NUM      1                 // 0 = auto from chip ID (recommended)
+// DIY: node 4, because the three v22 boards already use 1-3 (was 1).
+#define NODE_NUM      4                 // 0 = auto from chip ID (recommended)
 #define ROLE          "demo_HPK"           // "plant" or "control" (labels the plant)
 
 // A workshop session is a fixed 5-minute protocol (1 silence + 1 eurythmy +
@@ -85,9 +95,15 @@ const char* password = WIFI_PASS;
 // wrong), giving 126.7 Hz while headers claimed 100 Hz. 400/4 = 100 exactly
 // and 1000000/400 = 2500 us exactly, so no rounding either.
 const int   SAMPLE_RATE        = 400;
-const int   OUTPUT_RATE        = 400;   // store everything; was 100 (4x decimation) until Oct 2026
-#define     STORE_NOTCH          0      // 1 = apply the 50 Hz notch before storing (do it offline instead)
-#define     STORE_LOWPASS        0      // 1 = apply the ~21 Hz LP before storing (old behaviour)
+// DIY: the WROOM-32 has no PSRAM, so chunks must fit in internal heap. A
+// 5-min chunk at 400 Hz is ~240 KB (does not fit next to the 90 KB WiFi
+// reserve); at 100 Hz it is ~60 KB. So go back to 4x decimation, and since
+// decimating to 100 Hz puts 50 Hz exactly on Nyquist, the notch and LP must be
+// applied BEFORE storing to avoid aliasing (see Sept 2026 note above).
+// v22 values: OUTPUT_RATE 400, STORE_NOTCH 0, STORE_LOWPASS 0.
+const int   OUTPUT_RATE        = 100;   // DIY: 4x decimation (was 400)
+#define     STORE_NOTCH          1      // DIY: apply the 50 Hz notch before storing (was 0)
+#define     STORE_LOWPASS        1      // DIY: apply the ~21 Hz LP before storing (was 0)
 const int   SAMPLE_INTERVAL_US = 1000000 / SAMPLE_RATE;       // 2500 exactly
 const int   DECIMATION_FACTOR  = SAMPLE_RATE / OUTPUT_RATE;   // 4 exactly
 static_assert(SAMPLE_RATE % OUTPUT_RATE == 0,
@@ -95,7 +111,9 @@ static_assert(SAMPLE_RATE % OUTPUT_RATE == 0,
 static_assert(1000000 % SAMPLE_RATE == 0,
               "1000000/SAMPLE_RATE must be a whole number of microseconds");
 
-const int   ADC_PIN            = 4;     // Stefan S3
+// DIY: GPIO34 (ADC1_CH6, input-only) on the DevKit V1; was GPIO4 on Stefan's S3.
+// Must be an ADC1 pin: ADC2 cannot be read while WiFi is active on the ESP32.
+const int   ADC_PIN            = 34;
 const int   ADC_RESOLUTION     = 12;
 const float ADC_VOLTAGE_REF    = 3.3;
 
@@ -516,7 +534,7 @@ void setup() {
   Serial.printf("\n[boot] %s (%s)  chunk %d s @ %d Hz = %u B\n",
                 devId.c_str(), ROLE, CHUNK_SECONDS, OUTPUT_RATE, (unsigned)CHUNK_SZ);
 
-  Wire.begin(13, 12);                                   // Stefan's OLED pins
+  Wire.begin(21, 22);                                   // DIY: DevKit V1 default I2C (SDA21, SCL22); was 13/12 on Stefan's board
   if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) Serial.println("[oled] not found");
   display.clearDisplay(); display.setTextColor(SSD1306_WHITE); display.setTextSize(1);
   display.setCursor(0, 0); display.println("Biolingo field"); display.println("booting..."); display.display();
