@@ -52,12 +52,17 @@ def db():
 # version keeps the old shape and every INSERT naming a new column fails.
 # These are applied with ALTER TABLE on every start — idempotent and cheap.
 LATER_COLUMNS = {
-    "files":      {"role": "TEXT DEFAULT ''", "units": "TEXT DEFAULT ''"},
+    # mode: 'plant' / 'heart' as recorded by the box; '' = older firmware (plant)
+    "files":      {"role": "TEXT DEFAULT ''", "units": "TEXT DEFAULT ''",
+                   "mode": "TEXT DEFAULT ''"},
+    # mode = what the box reports it is doing, want_mode = what the GUI asked
+    # for ('' = no preference, keep whatever the box remembers), bpm = heart mode
     "heartbeats": {"queue": "INTEGER DEFAULT 0", "rssi": "INTEGER DEFAULT 0",
                    "role": "TEXT DEFAULT ''", "mv": "REAL DEFAULT 0",
                    "p2p": "REAL DEFAULT 0", "fill": "INTEGER DEFAULT 0",
                    "state": "TEXT DEFAULT 'rec'", "sat": "REAL DEFAULT 0", "armed": "INTEGER DEFAULT 1",
-                   "flush_req": "INTEGER DEFAULT 0"},
+                   "flush_req": "INTEGER DEFAULT 0", "mode": "TEXT DEFAULT ''",
+                   "want_mode": "TEXT DEFAULT ''", "bpm": "INTEGER DEFAULT 0"},
 }
 
 
@@ -113,7 +118,7 @@ init_db()
 # ── live preview ring buffers (RAM only; the WAV chunks remain the real data) ──
 from collections import deque, defaultdict
 LIVE_HZ = 12.5                       # preview rate after extra decimation on the ESP
-LIVE_MAX = int(LIVE_HZ * 180)        # keep ~3 minutes per device
+LIVE_MAX = int(25 * 180)             # ~3 minutes per device at up to 25 Hz (heart mode)
 LIVE = defaultdict(lambda: deque(maxlen=LIVE_MAX))   # device -> deque[(epoch, mV)]
 LIVE_HR = {}                                         # {"last": (epoch, bpm)}
 app = FastAPI(title="Biolingo Field Ingest")
@@ -162,6 +167,7 @@ def active_session(device=None):
 async def upload(device: str = Form(...), sample_rate: int = Form(100),
                  channels: int = Form(1), start_epoch: float = Form(...),
                  role: str = Form(""), units: str = Form("mV_x10"),
+                 mode: str = Form(""),
                  token: str = Form(""), file: UploadFile = File(...)):
     check_token(token)
     raw = await file.read()
@@ -188,10 +194,11 @@ async def upload(device: str = Form(...), sample_rate: int = Form(100),
     sess = active_session(device)
     with db() as c:
         c.execute("""INSERT INTO files(device,path,start_epoch,sample_rate,channels,
-                     duration,bytes,session_id,received_epoch,role,units)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                     duration,bytes,session_id,received_epoch,role,units,mode)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (device, str(fpath), start_epoch, sample_rate, channels,
-                   duration, len(raw), sess["id"] if sess else None, now_epoch(), role, units))
+                   duration, len(raw), sess["id"] if sess else None, now_epoch(), role, units,
+                   mode if mode in ("plant", "heart") else ""))
         c.execute("""INSERT INTO heartbeats(device,last_seen,sample_rate,channels)
                      VALUES(?,?,?,?) ON CONFLICT(device) DO UPDATE SET
                      last_seen=excluded.last_seen""",
@@ -200,7 +207,8 @@ async def upload(device: str = Form(...), sample_rate: int = Form(100),
 
 @app.post("/api/live_push")
 async def live_push(device: str = Form(...), token: str = Form(""),
-                    samples: str = Form(""), t_end: float = Form(0.0)):
+                    samples: str = Form(""), t_end: float = Form(0.0),
+                    hz: float = Form(LIVE_HZ)):
     """ESP32s push a short burst of decimated samples every ~2 s.
     Separate path from the GET so nginx can leave this one un-passworded."""
     check_token(token)
@@ -214,7 +222,8 @@ async def live_push(device: str = Form(...), token: str = Form(""),
     # whose clock is off (seen: -70 s on a university network) would otherwise
     # never fall inside the GUI's 60-s live window.
     end = t_end if abs(t_end - now_epoch()) < 30 else now_epoch()
-    dt = 1.0 / LIVE_HZ
+    # preview rate per push: 12.5 Hz (plant, older firmware) or 25 Hz (heart mode)
+    dt = 1.0 / (hz if 1.0 <= hz <= 100.0 else LIVE_HZ)
     start = end - dt * (len(vals) - 1)
     buf = LIVE[device]
     for i, v in enumerate(vals):
@@ -243,19 +252,21 @@ def live(seconds: float = 60.0):
 def heartbeat(device: str, rate: int = 0, ch: int = 0, queue: int = 0,
               rssi: int = 0, role: str = "", mv: float = 0.0,
               p2p: float = 0.0, fill: int = 0, state: str = "rec",
-              sat: float = 0.0, token: str = ""):
+              sat: float = 0.0, mode: str = "", bpm: int = 0, token: str = ""):
     check_token(token)
+    mode = mode if mode in ("plant", "heart") else ""      # '' = firmware without modes
     with db() as c:
         c.execute("""INSERT INTO heartbeats(device,last_seen,sample_rate,channels,queue,
-                     rssi,role,mv,p2p,fill,state,sat)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET
+                     rssi,role,mv,p2p,fill,state,sat,mode,bpm)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET
                      last_seen=excluded.last_seen, sample_rate=excluded.sample_rate,
                      channels=excluded.channels, queue=excluded.queue,
                      rssi=excluded.rssi, role=excluded.role, mv=excluded.mv,
                      p2p=excluded.p2p, fill=excluded.fill, state=excluded.state,
-                     sat=excluded.sat""",
-                  (device, now_epoch(), rate, ch, queue, rssi, role, mv, p2p, fill, state, sat))
-        row = c.execute("SELECT armed, flush_req FROM heartbeats WHERE device=?",
+                     sat=excluded.sat, mode=excluded.mode, bpm=excluded.bpm""",
+                  (device, now_epoch(), rate, ch, queue, rssi, role, mv, p2p, fill, state, sat,
+                   mode, bpm))
+        row = c.execute("SELECT armed, flush_req, want_mode FROM heartbeats WHERE device=?",
                         (device,)).fetchone()
         flush = bool(row["flush_req"]) if row else False
         if flush:
@@ -263,7 +274,11 @@ def heartbeat(device: str, rate: int = 0, ch: int = 0, queue: int = 0,
     # record: start/stop archiving (human standby switch).
     # flush:  close and upload the current partial chunk now, so the tail of a
     #         session is never lost to a power-off before the chunk fills.
-    return {"ok": True, "record": bool(row["armed"]) if row else True, "flush": flush}
+    # mode:   plant/heart as chosen in the GUI; until someone chooses, echo the
+    #         box's own (flash-remembered) mode so a server restart changes nothing.
+    want = (row["want_mode"] if row else "") or mode or "plant"
+    return {"ok": True, "record": bool(row["armed"]) if row else True, "flush": flush,
+            "mode": want}
 
 # optional WebSocket path (kept minimal; HTTP POST is the primary/robust path)
 @app.websocket("/ws")
@@ -430,12 +445,25 @@ async def arm_device(device: str, req: Request):
     return {"ok": True, "armed": bool(armed)}
 
 
+@app.post("/api/device/{device}/mode")
+async def set_mode(device: str, req: Request):
+    """Plant <-> heart. The box picks it up on its next heartbeat (<= 10 s),
+    seals the current chunk and continues in the new mode."""
+    d = await req.json()
+    mode = d.get("mode")
+    if mode not in ("plant", "heart"):
+        raise HTTPException(status_code=400, detail="mode must be 'plant' or 'heart'")
+    with db() as c:
+        c.execute("UPDATE heartbeats SET want_mode=? WHERE device=?", (mode, device))
+    return {"ok": True, "mode": mode}
+
+
 @app.get("/api/status")
 def status():
     with db() as c:
         hbs = [dict(r) for r in c.execute("SELECT * FROM heartbeats ORDER BY device")]
         files = [dict(r) for r in c.execute(
-            "SELECT id,device,start_epoch,duration,bytes,session_id,received_epoch "
+            "SELECT id,device,start_epoch,duration,bytes,session_id,received_epoch,mode "
             "FROM files ORDER BY id DESC LIMIT 15")]
         sess = active_session()
         gestures = [r["name"] for r in
@@ -719,11 +747,15 @@ async function refresh(){
            ${d.state==='idle'?'<span class="pill" style="background:#ff5a6a;color:#fff">PAUSED — no electrode</span>':''}
            ${d.state==='flat'?'<span class="pill" style="background:#ff5a6a;color:#fff">FLAT — no signal at all</span>':''}
            ${!d.armed?'<span class="pill" style="background:#8ba0c4;color:#06121e">STANDBY — not storing</span>':''}
+           ${d.mode==='heart'?`<span class="pill" style="background:#ff5a8a;color:#fff">♥ HEART ${d.bpm>0?d.bpm+' bpm':'— no rhythm yet'}</span>`:''}
+           ${d.mode && d.want_mode && d.want_mode!==d.mode?`<span class="pill" style="background:#e8b04b;color:#06121e">switching to ${d.want_mode}…</span>`:''}
+           ${d.mode?`<button class="sec modebtn" data-dev="${d.device}" data-to="${(d.want_mode||d.mode)==='heart'?'plant':'heart'}"
+             style="padding:4px 10px;font-size:12px;margin-left:auto">${(d.want_mode||d.mode)==='heart'?'→ plant mode':'→ heart mode'}</button>`:''}
            <button class="sec armbtn" data-dev="${d.device}" data-armed="${d.armed?1:0}"
-             style="padding:4px 10px;font-size:12px;margin-left:auto">${d.armed?'stop storing':'start storing'}</button>
+             style="padding:4px 10px;font-size:12px;${d.mode?'':'margin-left:auto'}">${d.armed?'stop storing':'start storing'}</button>
           </div>
           <div class="mut">online · ${d.rssi}dBm · ${d.mv.toFixed(1)} mV ·
-           p2p ${d.p2p.toFixed(1)} · ${d.state==='idle'?'idle':'recording '+d.fill+'%'}</div>
+           p2p ${d.p2p.toFixed(1)} · ${d.state==='idle'?'idle':'recording '+d.fill+'%'}${d.mode?' · '+d.mode+' mode':''}</div>
          </div>`
       // Offline: show ONLY how long it has been silent. The last readings are
       // stale and printing them next to a red dot reads as live data.
@@ -745,7 +777,7 @@ async function refresh(){
   }
 
   $('files').innerHTML=s.recent_files.map(f=>
-    `<div><span class="mut">${fmtT(f.start_epoch)}</span> ${f.device}
+    `<div><span class="mut">${fmtT(f.start_epoch)}</span> ${f.device}${f.mode==='heart'?' <span class="pill" style="background:#ff5a8a;color:#fff">♥ heart</span>':''}
      ${f.duration?f.duration.toFixed(0)+'s':''} · ${(f.bytes/1024).toFixed(0)}KB
      <a href="/files/${f.id}">wav</a></div>`).join('');
   document.querySelectorAll('.armbtn').forEach(b=>{
@@ -754,6 +786,14 @@ async function refresh(){
       await fetch('/api/device/'+encodeURIComponent(b.dataset.dev)+'/arm',
         {method:'POST',headers:{'Content-Type':'application/json'},
          body:JSON.stringify({armed:!on})});
+      refresh();
+    };
+  });
+  document.querySelectorAll('.modebtn').forEach(b=>{
+    b.onclick=async()=>{
+      await fetch('/api/device/'+encodeURIComponent(b.dataset.dev)+'/mode',
+        {method:'POST',headers:{'Content-Type':'application/json'},
+         body:JSON.stringify({mode:b.dataset.to})});
       refresh();
     };
   });

@@ -32,6 +32,18 @@
  * an ESP32 DevKit V1 (ESP32-WROOM-32, NO PSRAM). AD8232 OUTPUT -> RC low-pass
  * (10 kOhm / 1 uF, ~16 Hz) -> GPIO34; SSD1306 OLED on SDA21/SCL22 @ 0x3C;
  * powered from the 3V3 pin. Changes vs. the v22 firmware are marked "DIY:".
+ *
+ * HEART MODE (Nov 2026): the AD8232 is an ECG front end, so the box can also
+ * record a human heartbeat. The mode is switched at runtime from the server GUI
+ * (heartbeat reply "mode":"heart"/"plant") and remembered in flash (NVS).
+ * Stored data is the SAME in both modes (100 Hz, notch + LP, absolute mV), so
+ * the pipeline does not change; each WAV is tagged with its mode on upload and
+ * a switch seals the current chunk so no file mixes the two. Heart mode adds:
+ * a 0.5 Hz high-pass (removes breathing/baseline drift) for display + live
+ * preview, a QRS detector (slope energy, adaptive threshold, 300 ms refractory)
+ * giving BPM on the OLED and in the heartbeat, and a 25 Hz live preview.
+ * Note: the DIY board's RC filter (~16 Hz) softens the QRS - fine for BPM,
+ * not for clinical ECG shape. Not a medical device.
  * ==================================================================
  */
 
@@ -42,6 +54,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <time.h>
+#include <Preferences.h>
 #include "esp_timer.h"
 
 // =============== USER CONFIG ===============
@@ -55,7 +68,7 @@ const char* password = WIFI_PASS;
 // Replace the placeholder with the laptop's LAN IP (e.g. from `ipconfig`),
 // and make sure the server listens on SERVER_PORT. Original value was
 // "188.245.247.156" (hpk.biolingo.org).
-#define SERVER_HOST "LAPTOP_LAN_IP_HERE"
+#define SERVER_HOST "192.168.178.198"
 #define SERVER_PORT 8080
 #define UPLOAD_PATH "/upload"
 #define STATUS_PATH "/api/heartbeat"
@@ -69,8 +82,8 @@ const char* password = WIFI_PASS;
 //   NODE_NUM 1..99 -> fixed name "biolingo-field-01" etc. If you use this you
 //                  MUST change the number on every board before uploading, or
 //                  they all report as the same device and overwrite each other.
-// DIY: node 4, because the three v22 boards already use 1-3 (was 1).
-#define NODE_NUM      4                 // 0 = auto from chip ID (recommended)
+// DIY: node 4/5/6 = first/second/third DIY board (v22 boards use 1-3).
+#define NODE_NUM      5                 // 0 = auto from chip ID (recommended)
 #define ROLE          "demo_HPK"           // "plant" or "control" (labels the plant)
 
 // A workshop session is a fixed 5-minute protocol (1 silence + 1 eurythmy +
@@ -142,6 +155,84 @@ static float applyMainsNotch(float x) {
 int   decimationCounter = 0;
 float decimationAccumulator = 0.0;
 
+// =========== HEART MODE (see header) ===========
+// All of this runs on the 100 Hz stream, after decimation.
+const float HEART_HP_ALPHA  = 0.9695;                    // ~0.5 Hz high-pass at 100 Hz
+const int   HEART_LIVE_HZ   = 25;                        // live preview rate in heart mode
+const int   PLANT_LIVE_DIV  = OUTPUT_RATE * 2 / 25;      // 12.5 Hz preview (server default)
+const int   HEART_LIVE_DIV  = OUTPUT_RATE / HEART_LIVE_HZ;
+const int   MWI_N           = OUTPUT_RATE * 8 / 100;     // 80 ms energy integration window
+const uint32_t BEAT_REFRACT = OUTPUT_RATE * 3 / 10;      // 300 ms -> max 200 bpm
+const uint32_t RR_MAX       = OUTPUT_RATE * 2;           // 2 s    -> min 30 bpm
+const uint32_t BEAT_TIMEOUT = OUTPUT_RATE * 3;           // no beat for 3 s -> bpm unknown
+const float BEAT_MIN_ENERGY = 4.0;                       // (mV per 20 ms)^2; a flat line is no beat
+const int   RR_N            = 8;                         // median over the last 8 RR intervals
+static_assert(OUTPUT_RATE % HEART_LIVE_HZ == 0, "heart preview must divide OUTPUT_RATE");
+
+static volatile bool heartMode = false;                 // current mode (NVS-backed)
+static volatile int  wantMode  = -1;                    // -1 none, 0 plant, 1 heart (from server)
+static volatile int  bpm       = 0;                     // 0 = no stable rhythm yet
+static volatile uint32_t beatCount = 0;                 // OLED beat blink
+static volatile float heartMv  = 0.0;                   // high-passed value (display/preview)
+static float    hHpState = 0, hHpPrev = 0, hX1 = 0, hX2 = 0;
+static float    mwiBuf[MWI_N]; static int mwiIdx = 0; static float mwiSum = 0;
+static float    peakEnv = 0;   static bool aboveThr = false;
+static uint32_t decN = 0, lastBeatN = 0;
+static uint16_t rrBuf[RR_N];   static int rrCount = 0, rrIdx = 0, rrStreak = 0;
+static Preferences prefs;
+
+static void resetHeart(float x0) {
+  hHpState = 0; hHpPrev = x0; hX1 = hX2 = 0;
+  for (int i = 0; i < MWI_N; i++) mwiBuf[i] = 0;
+  mwiIdx = 0; mwiSum = 0; peakEnv = 0; aboveThr = false;
+  decN = 0; lastBeatN = 0; rrCount = 0; rrIdx = 0; rrStreak = 0; bpm = 0; heartMv = 0;
+}
+
+// One 100 Hz sample in. Simplified Pan-Tompkins: the QRS is the steepest part
+// of the ECG, so square the 20 ms slope, average over 80 ms, and call a beat
+// when that rises above 40 % of a slowly decaying peak envelope (~5 s).
+// Squaring makes it polarity-independent (electrodes may be swapped).
+static void heartStep(float mv) {
+  float hp = HEART_HP_ALPHA * (hHpState + mv - hHpPrev);
+  hHpState = hp; hHpPrev = mv; heartMv = hp;
+  float slope = hp - hX2; hX2 = hX1; hX1 = hp;
+  float e = slope * slope;
+  mwiSum += e - mwiBuf[mwiIdx]; mwiBuf[mwiIdx] = e;
+  if (++mwiIdx >= MWI_N) mwiIdx = 0;
+  float m = mwiSum / MWI_N;
+  decN++;
+
+  peakEnv *= 0.998f;
+  if (m > peakEnv) peakEnv = m;
+  if (aboveThr) {
+    if (m < 0.2f * peakEnv) aboveThr = false;            // hysteresis: wait for the QRS to end
+  } else if (m > 0.4f * peakEnv && peakEnv > BEAT_MIN_ENERGY &&
+             (lastBeatN == 0 || decN - lastBeatN > BEAT_REFRACT)) {
+    aboveThr = true;
+    if (lastBeatN) {
+      uint32_t rr = decN - lastBeatN;
+      if (rr <= RR_MAX) {
+        rrBuf[rrIdx] = (uint16_t)rr; rrIdx = (rrIdx + 1) % RR_N;
+        if (rrCount < RR_N) rrCount++;
+      } else { rrCount = 0; rrStreak = 0; }               // long gap: start over
+    }
+    lastBeatN = decN; beatCount++;
+    // Median gives the rate (one missed/extra beat can't move it). Noise also
+    // triggers "beats", but at irregular intervals: only report when the RR
+    // spread (IQR) is under 20 % of the median for 3 beats in a row.
+    // Offline test on synthetic ECG: 50-180 bpm within +-2; noise -> no bpm.
+    if (rrCount >= 4) {
+      uint16_t s[RR_N]; for (int i = 0; i < rrCount; i++) s[i] = rrBuf[i];
+      for (int i = 1; i < rrCount; i++) { uint16_t k = s[i]; int j = i - 1;
+        while (j >= 0 && s[j] > k) { s[j + 1] = s[j]; j--; } s[j + 1] = k; }
+      uint16_t med = s[rrCount / 2], iqr = s[3 * rrCount / 4] - s[rrCount / 4];
+      rrStreak = (iqr * 5 <= med) ? rrStreak + 1 : 0;
+      bpm = (rrStreak >= 3) ? (int)roundf(60.0f * OUTPUT_RATE / med) : 0;
+    }
+  }
+  if (lastBeatN && decN - lastBeatN > BEAT_TIMEOUT) { bpm = 0; rrCount = 0; rrStreak = 0; }
+}
+
 // =============== OLED ===============
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -154,7 +245,7 @@ static const uint32_t FRAMES    = (uint32_t)OUTPUT_RATE * CHUNK_SECONDS;
 static const uint32_t PCM_BYTES = FRAMES * 2;
 static const size_t   CHUNK_SZ  = WAV_HDR + PCM_BYTES;
 
-struct Chunk { uint8_t* buf; uint32_t startMillis; bool full; uint32_t partialFrames; };
+struct Chunk { uint8_t* buf; uint32_t startMillis; bool full; uint32_t partialFrames; bool heart; };
 static Chunk    qbuf[QUEUE_DEPTH];
 static int      qDepth = 0;
 static volatile int qCount = 0, qHead = 0, qTail = 0;
@@ -175,7 +266,7 @@ static volatile uint32_t satCount = 0, sampCount = 0;
 static uint32_t badSince = 0;
 
 // live preview trace (separate from the WAV chunks - only for the GUI)
-static const int LIVE_CAP = 40;
+static const int LIVE_CAP = 64;                 // 2 s at up to 25 Hz (heart mode) + slack
 static int16_t liveBuf[LIVE_CAP];
 static volatile int liveCount = 0, liveDecCnt = 0;
 
@@ -249,10 +340,12 @@ static void sampleCb(void*) {
   if (v < -32768) v = -32768;
   int16_t sm = (int16_t)v;
 
+  if (heartMode) heartStep(dec);                  // display/BPM only; storage unchanged
+
   portENTER_CRITICAL_ISR(&qSpin);
   Chunk& c = qbuf[qTail];
   if (recording && c.buf && !c.full) {
-    if (frameCount == 0) c.startMillis = millis();
+    if (frameCount == 0) { c.startMillis = millis(); c.heart = heartMode; }
     uint8_t* d = c.buf + WAV_HDR + (size_t)frameCount * 2;
     d[0] = (uint8_t)(sm & 0xFF); d[1] = (uint8_t)((sm >> 8) & 0xFF);
     if (++frameCount >= FRAMES) {
@@ -263,12 +356,14 @@ static void sampleCb(void*) {
       else qTail = nxt;
     }
   }
-  if (++liveDecCnt >= OUTPUT_RATE * 2 / 25) {  // exactly 12.5 Hz preview (server LIVE_HZ) at any output rate
+  // plant: exactly 12.5 Hz preview (server LIVE_HZ); heart: 25 Hz so beats show
+  if (++liveDecCnt >= (heartMode ? HEART_LIVE_DIV : PLANT_LIVE_DIV)) {
     liveDecCnt = 0;
     // Preview the notched value, not the stored raw reading: 32 raw samples are
     // exactly four mains periods, so a raw strobe would always hit the same hum
     // phase and show a flat line at a rail when the input is railed.
-    int32_t lv = (int32_t)roundf(lastMv * 10.0);
+    // Heart mode previews the high-passed value so beats are not lost in drift.
+    int32_t lv = (int32_t)roundf((heartMode ? heartMv : lastMv) * 10.0);
     if (lv > 32767) lv = 32767; if (lv < -32768) lv = -32768;
     if (liveCount < LIVE_CAP) liveBuf[liveCount++] = (int16_t)lv;
   }
@@ -329,7 +424,7 @@ static void trySyncTime() {
 }
 
 // =============== upload ===============
-static bool uploadChunk(uint8_t* wav, size_t wavLen, time_t startEpoch) {
+static bool uploadChunk(uint8_t* wav, size_t wavLen, time_t startEpoch, bool heart) {
   if (WiFi.status() != WL_CONNECTED) return false;
   const char* bnd = "----biolingoBoundary7MA4YWxk";
   char fname[96]; snprintf(fname, sizeof(fname), "%s_%ld.wav", devId.c_str(), (long)startEpoch);
@@ -339,6 +434,7 @@ static bool uploadChunk(uint8_t* wav, size_t wavLen, time_t startEpoch) {
     "--" + bnd + "\r\nContent-Disposition: form-data; name=\"sample_rate\"\r\n\r\n" + String(OUTPUT_RATE) + "\r\n"
     "--" + bnd + "\r\nContent-Disposition: form-data; name=\"channels\"\r\n\r\n1\r\n"
     "--" + bnd + "\r\nContent-Disposition: form-data; name=\"units\"\r\n\r\nmV_x10\r\n"
+    "--" + bnd + "\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\n" + (heart ? "heart" : "plant") + "\r\n"
     "--" + bnd + "\r\nContent-Disposition: form-data; name=\"start_epoch\"\r\n\r\n" + String((long)startEpoch) + "\r\n"
     "--" + bnd + "\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n" + DEVICE_TOKEN + "\r\n"
     "--" + bnd + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fname + "\"\r\n"
@@ -382,13 +478,13 @@ static void sendHeartbeat() {
   p2p = (winMax > winMin) ? (winMax - winMin) : 0.0;
   winMin = 1e9; winMax = -1e9;                    // reset window
 
-  HTTPClient http; char url[280];
+  HTTPClient http; char url[400];
   snprintf(url, sizeof(url),
-           "http://%s:%d%s?device=%s&role=%s&rate=%d&ch=1&queue=%d&rssi=%d&mv=%.1f&p2p=%.1f&fill=%lu&state=%s&sat=%.1f&token=%s",
+           "http://%s:%d%s?device=%s&role=%s&rate=%d&ch=1&queue=%d&rssi=%d&mv=%.1f&p2p=%.1f&fill=%lu&state=%s&sat=%.1f&mode=%s&bpm=%d&token=%s",
            SERVER_HOST, SERVER_PORT, STATUS_PATH, devId.c_str(), ROLE, OUTPUT_RATE,
            qCount, WiFi.RSSI(), lastMv, p2p, (unsigned long)(100UL * frameCount / FRAMES),
            recording ? (suspect ? "flat" : "rec") : "idle",
-           satFrac * 100.0, DEVICE_TOKEN);
+           satFrac * 100.0, heartMode ? "heart" : "plant", heartMode ? (int)bpm : 0, DEVICE_TOKEN);
   http.begin(url);
   int code = http.GET();
   if (code == 200) {
@@ -403,30 +499,50 @@ static void sendHeartbeat() {
       Serial.printf("[server] %s storing\n", want ? "START" : "STOP");
     }
     if (body.indexOf("\"flush\":true") >= 0) flushReq = true;
+    // Mode switch from the GUI. An older server sends no "mode" -> no change.
+    if      (body.indexOf("\"mode\":\"heart\"") >= 0) wantMode = 1;
+    else if (body.indexOf("\"mode\":\"plant\"") >= 0) wantMode = 0;
   }
   http.end();
 }
 
-// Close the chunk currently being filled (however short), seal it as a valid
-// WAV, and hand it to the upload queue. Called when the server sets flush
-// (e.g. End session) so the session tail does not wait for the 5-minute
-// boundary or vanish on power-off.
-static void flushPartialChunk() {
-  portENTER_CRITICAL(&qSpin);
+// Seal the chunk being filled (however short) as a valid WAV and queue it.
+// Caller holds qSpin. Returns the number of frames sealed (0 = nothing to seal).
+static uint32_t sealPartialLocked() {
   uint32_t n = frameCount;
   Chunk& c = qbuf[qTail];
-  bool ok = (c.buf && !c.full && n > 0);
-  if (ok) {
-    writeWavHeaderN(c.buf, n);
-    c.partialFrames = n;
-    c.full = true; qCount++; frameCount = 0;
-    int nxt = (qTail + 1) % qDepth;
-    if (qbuf[nxt].full || !qbuf[nxt].buf) overflowed = true;
-    else qTail = nxt;
-  }
+  if (!(c.buf && !c.full && n > 0)) return 0;
+  writeWavHeaderN(c.buf, n);
+  c.partialFrames = n;
+  c.full = true; qCount++; frameCount = 0;
+  int nxt = (qTail + 1) % qDepth;
+  if (qbuf[nxt].full || !qbuf[nxt].buf) overflowed = true;
+  else qTail = nxt;
+  return n;
+}
+
+// Close the chunk currently being filled and hand it to the upload queue.
+// Called when the server sets flush (e.g. End session) so the session tail
+// does not wait for the 5-minute boundary or vanish on power-off.
+static void flushPartialChunk() {
+  portENTER_CRITICAL(&qSpin);
+  uint32_t n = sealPartialLocked();
   portEXIT_CRITICAL(&qSpin);
-  if (ok) Serial.printf("[flush] sealed partial chunk: %lu frames (%.1fs)\n",
-                        (unsigned long)n, n / (float)OUTPUT_RATE);
+  if (n) Serial.printf("[flush] sealed partial chunk: %lu frames (%.1fs)\n",
+                       (unsigned long)n, n / (float)OUTPUT_RATE);
+}
+
+// Switch plant <-> heart. The partial chunk is sealed in the same critical
+// section as the switch, so every WAV holds exactly one mode.
+static void applyMode(bool heart) {
+  portENTER_CRITICAL(&qSpin);
+  uint32_t n = sealPartialLocked();
+  resetHeart(lastMv);
+  heartMode = heart;
+  liveDecCnt = 0;
+  portEXIT_CRITICAL(&qSpin);
+  prefs.putBool("heart", heart);
+  Serial.printf("[mode] -> %s (sealed %lu frames)\n", heart ? "HEART" : "PLANT", (unsigned long)n);
 }
 
 static void sendLive() {
@@ -440,7 +556,8 @@ static void sendLive() {
   for (int i = 0; i < n; i++) { if (i) csv += ','; csv += String(tmp[i]); }
 
   String body = "device=" + devId + "&token=" + DEVICE_TOKEN +
-                "&t_end=" + String((long)epochFor(millis())) + "&samples=" + csv;
+                "&t_end=" + String((long)epochFor(millis())) +
+                "&hz=" + String(heartMode ? (float)HEART_LIVE_HZ : 12.5f, 1) + "&samples=" + csv;
 
   HTTPClient http; char url[128];
   snprintf(url, sizeof(url), "http://%s:%d/api/live_push", SERVER_HOST, SERVER_PORT);
@@ -515,8 +632,17 @@ static void updateDisplay() {
   else if (!recording) display.print("PAUSED");
   else if (suspect)    display.printf("REC %lu%%  FLAT!", (unsigned long)(100UL * frameCount / FRAMES));
   else                 display.printf("REC  %lu%%", (unsigned long)(100UL * frameCount / FRAMES));
-  display.setCursor(0, 48); display.printf("V: %.1f mV", lastMv);
-  display.setCursor(0, 56); display.printf("p2p: %.1f %s", gateP2p, timeValid ? "" : "NOTIME");
+  if (heartMode) {
+    static uint32_t shownBeats = 0;
+    bool blink = (beatCount != shownBeats); shownBeats = beatCount;
+    display.setCursor(0, 48);
+    if (bpm > 0) display.printf("HEART %3d bpm %s", (int)bpm, blink ? "<3" : "");
+    else         display.printf("HEART --- bpm %s", blink ? "<3" : "");
+    display.setCursor(0, 56); display.printf("p2p: %.1f %s", gateP2p, timeValid ? "" : "NOTIME");
+  } else {
+    display.setCursor(0, 48); display.printf("V: %.1f mV", lastMv);
+    display.setCursor(0, 56); display.printf("p2p: %.1f %s", gateP2p, timeValid ? "" : "NOTIME");
+  }
   display.display();
 }
 
@@ -531,8 +657,11 @@ void setup() {
   snprintf(idbuf, sizeof(idbuf), "biolingo-demo_HPK-%02d", NODE_NUM);
 #endif
   devId = String(idbuf);
-  Serial.printf("\n[boot] %s (%s)  chunk %d s @ %d Hz = %u B\n",
-                devId.c_str(), ROLE, CHUNK_SECONDS, OUTPUT_RATE, (unsigned)CHUNK_SZ);
+  prefs.begin("biolingo", false);
+  heartMode = prefs.getBool("heart", false);         // last mode survives a power cycle
+  Serial.printf("\n[boot] %s (%s)  chunk %d s @ %d Hz = %u B  mode %s\n",
+                devId.c_str(), ROLE, CHUNK_SECONDS, OUTPUT_RATE, (unsigned)CHUNK_SZ,
+                heartMode ? "HEART" : "PLANT");
 
   Wire.begin(21, 22);                                   // DIY: DevKit V1 default I2C (SDA21, SCL22); was 13/12 on Stefan's board
   if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) Serial.println("[oled] not found");
@@ -555,7 +684,7 @@ void setup() {
   Serial.printf("[mem] PSRAM %u bytes, heap %u bytes, chunk %u bytes\n",
                 (unsigned)psram, (unsigned)ESP.getFreeHeap(), (unsigned)CHUNK_SZ);
 
-  for (int i = 0; i < QUEUE_DEPTH; i++) { qbuf[i].buf = nullptr; qbuf[i].full = false; qbuf[i].partialFrames = 0; }
+  for (int i = 0; i < QUEUE_DEPTH; i++) { qbuf[i].buf = nullptr; qbuf[i].full = false; qbuf[i].partialFrames = 0; qbuf[i].heart = false; }
   qDepth = 0;
   for (int i = 0; i < QUEUE_DEPTH; i++) {
     size_t avail = psram ? ESP.getFreePsram() : ESP.getFreeHeap();
@@ -582,6 +711,7 @@ void setup() {
   lpFilterState = v0; hpPrevInput = v0; hpFilterState = 0.0;
   for (int i = 0; i < NOTCH_N; i++) notchBuf[i] = v0;   // prime the notch so it starts settled
   notchSum = v0 * NOTCH_N; notchIdx = 0;
+  resetHeart(v0);
 
   lastWifiCheck = millis();
   const esp_timer_create_args_t targs = {
@@ -614,6 +744,12 @@ void loop() {
   // server asked us to save the partial chunk now (End session / manual flush)
   if (flushReq) { flushReq = false; flushPartialChunk(); }
 
+  // server asked for the other mode (GUI button)
+  if (wantMode >= 0) {
+    bool h = (wantMode == 1); wantMode = -1;
+    if (h != heartMode) applyMode(h);
+  }
+
   // flush queue oldest-first; only once we can stamp a real wall-clock time
   if (qCount > 0 && timeValid && WiFi.status() == WL_CONNECTED) {
     Chunk& c = qbuf[qHead];
@@ -622,7 +758,7 @@ void loop() {
       size_t wavLen = WAV_HDR + (size_t)c.partialFrames * 2;   // real length (full or partial)
       Serial.printf("[tx] chunk epoch %ld (%lu frames, queue %d)\n",
                     (long)ep, (unsigned long)c.partialFrames, qCount);
-      if (uploadChunk(c.buf, wavLen, ep)) {
+      if (uploadChunk(c.buf, wavLen, ep, c.heart)) {
         portENTER_CRITICAL(&qSpin);
         c.full = false; qCount--; qHead = (qHead + 1) % qDepth;
         if (overflowed) { qTail = (qTail + 1) % qDepth; overflowed = false; }
