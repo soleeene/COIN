@@ -25,7 +25,8 @@ The climate data is not uploaded yet.
 |---|---|---|
 | 2026-12-09 | 12:01 | Recording starts (server running continuously from here on) |
 | 2026-12-11 | 12:22 | Neighbour apples added: first test channel (rotten apple, 128 g), then control channel (healthy apple, 194 g), then dummy channel (sham: same movements, nothing added) |
-| 2026-12-11 | 20:13 | HPK-05 (test) had lost electrode contact; pads pressed on again and fixed with tape |
+| 2026-12-11 | ~18:37 | HPK-05 (test) loses electrode contact (for about 2 h) |
+| 2026-12-11 | 20:13 | HPK-05 (test) pads pressed on again and fixed with tape |
 | 2026-12-11 | 20:32 | HPK-04 (control) pads also fixed with tape |
 | 2026-12-13 | 12:13 | End of run |
 
@@ -59,8 +60,9 @@ before it was used in this run.
 - **No gaps.** The server ran without a restart for the whole run, and every box delivered a chunk
   every 5 minutes.
 - **Saturation** (`sat` > 5 % in the 10 s heartbeat): HPK-04 0.2 %, HPK-05 0.1 %, HPK-06 0.0 % of heartbeats.
-- **HPK-05 (test) contact problem on 2026-12-11, 18:35–20:20.** Seen in the data: the noise rises from
-  about 18:10, and from 18:35 the signal spread is 70–300 mV instead of the usual ~5 mV. It is clean
+- **HPK-05 (test) contact problem on 2026-12-11, 18:35–20:20.** Contact was lost at about 18:37
+  (run notes). Seen in the data: the noise rises from about 18:10, and from 18:35 the signal spread is
+  70–300 mV instead of the usual ~5 mV. It is clean
   again from 20:21, after the pads were pressed on and taped. The ADC did not rail, so the
   saturation check does not catch it. **Leave this period out** of the analysis.
   `events.csv` only drops ±15 min around the logged fix, so this needs its own exclusion.
@@ -78,7 +80,7 @@ python apple_analysis/analyze_apples.py --data "Testrun 1 (cologne)" \
 - `design.csv`: before = start to the neighbour being added (about 48 h),
   after = neighbour added to end of run (about 48 h). Times in UTC.
   `sensor_type` is `diy` for all three boxes. `logger` for the test channel is `temp2` (the bag logger).
-- `events.csv`: the two pad fixes (UTC).
+- `events.csv`: HPK-05 contact lost and the two pad fixes (UTC).
 - When the climate data is added, save it as `climate.csv` with columns
   `time` (UTC), `sensor` (`room` for Temp 1, `temp2` for Temp 2), `temp_c`, `humidity`,
   and pass it with `--climate`.
