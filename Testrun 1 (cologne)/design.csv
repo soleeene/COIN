@@ -1,0 +1,4 @@
+run,device,condition,sensor_type,site,logger,start_utc,neighbour_utc,end_utc
+1,biolingo-demo_HPK-06,dummy,diy,germany,,2026-12-09T11:01:00Z,2026-12-11T11:22:00Z,2026-12-13T11:13:00Z
+1,biolingo-demo_HPK-04,control,diy,germany,,2026-12-09T11:01:00Z,2026-12-11T11:22:00Z,2026-12-13T11:13:00Z
+1,biolingo-demo_HPK-05,test,diy,germany,temp2,2026-12-09T11:01:00Z,2026-12-11T11:22:00Z,2026-12-13T11:13:00Z
