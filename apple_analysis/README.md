@@ -35,7 +35,8 @@ The report should show a difference near +0.35. Use `--effect 1.0` for no effect
      `end_utc` is optional (default: as long after as before).
 3. Optional files (each one adds a section to the report; see the `*_example.csv` templates):
    - `events.csv`: columns `time` (UTC) and `note`, every bag opening or touch. Bins near an event are left out,
-     and the notes explain jumps in the signal.
+     and the notes explain jumps in the signal. Add an optional `end` column (UTC) to drop a whole stretch,
+     for example lost electrode contact: everything from `time` to `end` is left out on all channels.
    - `climate.csv`: columns `time` (UTC), `sensor`, `temp_c`, `humidity`. `sensor` is the logger of a bag (column
      `logger` in the design file, default = the device name) or `room`. Hourly is enough. Used as control variables.
    - `weights.csv`: columns `run`, `role`, `weight_start_g`, `weight_end_g`: weight loss per apple.

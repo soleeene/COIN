@@ -17,7 +17,7 @@ Climate loggers:
 - **Temp 1**: room temperature and humidity.
 - **Temp 2**: inside the zip bag of the test channel (HPK-05).
 
-The climate data is not uploaded yet.
+Climate data: `climate.csv`, hourly readings for both loggers (see Analysis).
 
 ## Timeline
 
@@ -64,8 +64,9 @@ before it was used in this run.
   (run notes). Seen in the data: the noise rises from about 18:10, and from 18:35 the signal spread is
   70–300 mV instead of the usual ~5 mV. It is clean
   again from 20:21, after the pads were pressed on and taped. The ADC did not rail, so the
-  saturation check does not catch it. **Leave this period out** of the analysis.
-  `events.csv` only drops ±15 min around the logged fix, so this needs its own exclusion.
+  saturation check does not catch it. This period is left out of the analysis: `events.csv` has a
+  window row (`time` to `end`) covering 18:10–20:21 CET (17:10–19:21 UTC), and the script drops it plus
+  15 min either side on all three channels, so the channels stay comparable.
 - **HPK-04 (control)**: short disturbance 20:26–20:35 on 2026-12-11 while the pads were taped,
   clean before and after.
 
@@ -74,13 +75,13 @@ before it was used in this run.
 ```
 python apple_analysis/analyze_apples.py --data "Testrun 1 (cologne)" \
     --design "Testrun 1 (cologne)/design.csv" --events "Testrun 1 (cologne)/events.csv" \
-    --weights "Testrun 1 (cologne)/weights.csv" --out results_testrun1
+    --weights "Testrun 1 (cologne)/weights.csv" --climate "Testrun 1 (cologne)/climate.csv" \
+    --out results_testrun1
 ```
 
 - `design.csv`: before = start to the neighbour being added (about 48 h),
   after = neighbour added to end of run (about 48 h). Times in UTC.
   `sensor_type` is `diy` for all three boxes. `logger` for the test channel is `temp2` (the bag logger).
-- `events.csv`: HPK-05 contact lost and the two pad fixes (UTC).
-- When the climate data is added, save it as `climate.csv` with columns
-  `time` (UTC), `sensor` (`room` for Temp 1, `temp2` for Temp 2), `temp_c`, `humidity`,
-  and pass it with `--climate`.
+- `events.csv`: the HPK-05 bad-contact window (with an `end` time) and the two pad fixes (UTC).
+- `climate.csv`: columns `time` (UTC), `sensor` (`room` = Temp 1, `temp2` = Temp 2), `temp_c`, `humidity`.
+  The loggers record local time, so the times were converted to UTC (one hour earlier).
