@@ -7,9 +7,8 @@ compared with adding a healthy apple? Three channels run in parallel (dummy, con
 ## Files
 - `analyze_apples.py`: the analysis.
 - `make_demo_data.py`: makes fake data in the server's format, to try the analysis first. It can also add a sudden jump on one channel, a warmer test bag, several sites, and writes example climate, event and weight files.
-- `pilot_compare.py`: compares several sensors band by band (used on Peter's pilot recordings, which have no before/after).
 - `power_sim.py`: how many runs do we need? Smallest effect the main test can find with 2 to 8 runs.
-- Templates (example values only): `design_example.csv`, `events_example.csv`, `climate_example.csv`, `weights_example.csv`.
+- Templates (example values only; times always in UTC, climate `sensor` = the design file's `logger` or `room`): `design_example.csv`, `events_example.csv`, `climate_example.csv`, `weights_example.csv`.
 
 ## Set up
 ```
