@@ -36,7 +36,9 @@ Input
   --data    folder with the server's files (<device>/<device>_<UTC>_<epoch>.wav)
   --design  CSV, one row per run x device (see design_example.csv)
   --events  optional CSV with a column "time" (UTC) and optionally "note": bag openings, touches.
-            Bins within --exclude-events-min of an event are dropped.
+            Bins within --exclude-events-min of an event are dropped. An optional "end" column (UTC) turns a row
+            into a time window (e.g. lost electrode contact): every bin from time to end, plus the same margin,
+            is dropped on all channels.
   --climate optional CSV with columns time (UTC), sensor, temp_c, humidity. "sensor" is the logger id of a bag
             (column "logger" in the design file, default = the device name) or "room". Used as control variables.
   --weights optional CSV (run, role, weight_start_g, weight_end_g): weight loss per apple goes into the report.
@@ -475,10 +477,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     design = read_design(a.design)
     files = find_files(a.data)
-    events, event_notes = [], []
+    events, event_ends, event_notes = [], [], []
     if a.events:
         ev = pd.read_csv(a.events)
         events = list(to_epoch(ev["time"]))
+        ends = list(to_epoch(ev["end"])) if "end" in ev.columns else [np.nan] * len(events)
+        event_ends = [e if pd.isna(x) else x for e, x in zip(events, ends)]   # point events: end = time
         event_notes = list(ev["note"].fillna("")) if "note" in ev.columns else [""] * len(events)
     clim = read_climate(a.climate) if a.climate else None
 
@@ -511,8 +515,8 @@ def main():
         ph = np.full(len(f), "excluded", dtype=object)
         ph[((f.t_epoch >= r["start"] + a.skip_start_hours * 3600) & (t_end <= r["nb"] - ex)).to_numpy()] = "before"
         ph[((f.t_epoch >= r["nb"] + ex) & (t_end <= r["end"])).to_numpy()] = "after"
-        for e in events:                       # logged bag openings or touches
-            near = (f.t_epoch < e + a.exclude_events_min * 60) & (t_end > e - a.exclude_events_min * 60)
+        for e, e_end in zip(events, event_ends):   # logged bag openings, touches, contact-loss windows
+            near = (f.t_epoch < e_end + a.exclude_events_min * 60) & (t_end > e - a.exclude_events_min * 60)
             ph[near.to_numpy()] = "excluded"
         f["phase"] = ph
         f.loc[f.flag != "ok", "phase"] = "excluded"
@@ -608,8 +612,8 @@ def main():
         def why(row):
             if abs(row.t_epoch - row.nb) <= ex_s + a.bin_seconds:
                 return "at the neighbour being added"
-            for e, nt in zip(events, event_notes):
-                if abs(row.t_epoch - e) <= 30 * 60 + a.bin_seconds:
+            for e, e_end, nt in zip(events, event_ends, event_notes):
+                if e - 30 * 60 - a.bin_seconds <= row.t_epoch <= e_end + 30 * 60 + a.bin_seconds:
                     return "near a logged event" + (f" ({nt})" if nt else "")
             return "UNEXPLAINED"
         J["explained_by"] = J.apply(why, axis=1)

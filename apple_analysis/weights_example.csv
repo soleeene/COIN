@@ -1,0 +1,5 @@
+run,role,weight_start_g,weight_end_g
+1,test healthy (from start),215,214
+1,test rotten (added at neighbour time),128,127
+1,control healthy (from start),202,202
+1,control healthy (added at neighbour time),194,193

@@ -7,9 +7,8 @@ compared with adding a healthy apple? Three channels run in parallel (dummy, con
 ## Files
 - `analyze_apples.py`: the analysis.
 - `make_demo_data.py`: makes fake data in the server's format, to try the analysis first. It can also add a sudden jump on one channel, a warmer test bag, several sites, and writes example climate, event and weight files.
-- `pilot_compare.py`: compares several sensors band by band (used on Peter's pilot recordings, which have no before/after).
 - `power_sim.py`: how many runs do we need? Smallest effect the main test can find with 2 to 8 runs.
-- Templates (example values only): `design_example.csv`, `events_example.csv`, `climate_example.csv`, `weights_example.csv`.
+- Templates (example values only; times always in UTC, climate `sensor` = the design file's `logger` or `room`): `design_example.csv`, `events_example.csv`, `climate_example.csv`, `weights_example.csv`.
 
 ## Set up
 ```
@@ -35,7 +34,8 @@ The report should show a difference near +0.35. Use `--effect 1.0` for no effect
      `end_utc` is optional (default: as long after as before).
 3. Optional files (each one adds a section to the report; see the `*_example.csv` templates):
    - `events.csv`: columns `time` (UTC) and `note`, every bag opening or touch. Bins near an event are left out,
-     and the notes explain jumps in the signal.
+     and the notes explain jumps in the signal. Add an optional `end` column (UTC) to drop a whole stretch,
+     for example lost electrode contact: everything from `time` to `end` is left out on all channels.
    - `climate.csv`: columns `time` (UTC), `sensor`, `temp_c`, `humidity`. `sensor` is the logger of a bag (column
      `logger` in the design file, default = the device name) or `room`. Hourly is enough. Used as control variables.
    - `weights.csv`: columns `run`, `role`, `weight_start_g`, `weight_end_g`: weight loss per apple.
