@@ -13,15 +13,15 @@ switched to the new firmware during the first hour of the run (see Data quality)
 
 | Box | Channel | Apple at start |
 |---|---|---|
-| `biolingo-demo_HPK-04` | control | healthy apple, 158 g |
-| `biolingo-demo_HPK-05` | test | healthy apple, 160 g |
-| `biolingo-demo_HPK-06` | dummy | none (electrodes only) |
+| `biolingo-demo_HPK-04` | dummy | none (electrodes only) |
+| `biolingo-demo_HPK-05` | control | healthy apple, 158 g |
+| `biolingo-demo_HPK-06` | test | healthy apple, 160 g |
 
-The box-to-channel assignment is taken over from Testrun 1. It was not written down for this run.
+**Note:** the assignment differs from Testrun 1 (there: 04 control, 05 test, 06 dummy).
 
 Climate loggers (`climate.csv`):
 - **Temp 1** (`room`): room temperature and humidity.
-- **Temp 2** (`temp2`): inside the zip bag of the test channel (HPK-05), as in Testrun 1.
+- **Temp 2** (`temp2`): inside the zip bag of the test channel (HPK-06), as in Testrun 1.
 
 ## Timeline
 
@@ -33,17 +33,17 @@ Climate loggers (`climate.csv`):
 | 2026-12-20 | 22:46 | Recording stops on all boxes for under 1 min. Not in the run notes; probably a short power interruption |
 | 2026-12-21 | 15:53 | Neighbour apples added: rotten apple (130 g) to the test channel, healthy apple (152 g) to the control channel |
 | 2026-12-22 | 19:32 | Power loss: recording stops on all boxes for about 1 min (noted as 19:34, day taken from the data) |
-| 2026-12-23 | 13:45 | HPK-05 (test) loses electrode contact, until the end of the run |
+| 2026-12-23 | 13:45 | HPK-05 (control) loses electrode contact, until the end of the run |
 | 2026-12-23 | 15:50 | End of run. Apples weighed |
 
 ## Apple weights
 
 | Channel | Apple | Start | End (2026-12-23) |
 |---|---|---|---|
-| test (HPK-05) | healthy apple, from start | 160 g | 159 g |
-| test (HPK-05) | rotten apple, added 2026-12-21 | 130 g | not weighed |
-| control (HPK-04) | healthy apple, from start | 158 g | 156 g |
-| control (HPK-04) | healthy apple, added 2026-12-21 | 152 g | 152 g |
+| test (HPK-06) | healthy apple, from start | 160 g | 159 g |
+| test (HPK-06) | rotten apple, added 2026-12-21 | 130 g | not weighed |
+| control (HPK-05) | healthy apple, from start | 158 g | 156 g |
+| control (HPK-05) | healthy apple, added 2026-12-21 | 152 g | 152 g |
 
 The rotten apple weighed 162 g when it was bought, 131 g on 2026-12-19 and 130 g when it was
 added on 2026-12-21. It had lost about 20 % of its weight before it was used in this run.
@@ -69,7 +69,7 @@ database lists exactly these files, so nothing is missing.
 
 ## Data quality
 
-- **Start of run, 2026-12-19 15:50–16:45: leave out.** HPK-04 and HPK-05 are railed (0 or 3300 mV)
+- **Start of run, 2026-12-19 15:50–16:45: leave out.** HPK-04 (dummy) and HPK-05 (control) are railed (0 or 3300 mV)
   until about 16:05. The boxes were then flashed to 400 Hz. Recording paused on HPK-04 16:02–16:12 and 16:15–16:16,
   HPK-05 16:02–16:07 and 16:12–16:18, HPK-06 16:02–16:12 and 16:15–16:19. Each box was reset over USB once or twice up to 16:40, with
   a short disturbance each time. The analysis skips the first 2 h after the start anyway.
@@ -80,11 +80,12 @@ database lists exactly these files, so nothing is missing.
 - **Signal spread** (standard deviation of the 50 Hz-notched signal per 5 minutes, median): HPK-04 10 mV,
   HPK-05 8 mV, HPK-06 9 mV. Higher than Testrun 1 (~5 mV), because the data is no longer
   low-pass filtered on the box.
-- **Neighbour apples added, 2026-12-21:** handling is visible at 15:52 on HPK-06 (dummy) and at 15:53
-  on HPK-05 (test), barely on HPK-04 (control, 15:52). Clean again within a minute.
-- **HPK-05 (test) contact problem on 2026-12-23 from 13:45 to the end of the run.** The signal spread
+- **Neighbour apples added, 2026-12-21:** handling is visible first at 15:52 on HPK-06 (test, rotten
+  apple), then at 15:53 on HPK-05 (control, healthy apple), and only slightly on HPK-04 (dummy, 15:52).
+  Clean again within a minute.
+- **HPK-05 (control) contact problem on 2026-12-23 from 13:45 to the end of the run.** The signal spread
   rises from ~8 mV to 350–500 mV and the mean drops from 1565 to ~1330 mV. The ADC does not rail, so the
-  saturation check does not catch it. **Leave this period out.** `design.csv` ends the test channel at
+  saturation check does not catch it. **Leave this period out.** `design.csv` ends the control channel at
   13:35 (12:35 UTC) for this reason; the other two channels run to 15:50.
 
 ## Analysis
@@ -100,9 +101,9 @@ python apple_analysis/analyze_apples.py --data "Testrun 2 (cologne)" \
 ```
 
 - `design.csv`: before = start to the neighbour being added (about 48 h),
-  after = neighbour added to end of run (about 48 h; test channel about 46 h, see above). Times in UTC.
+  after = neighbour added to end of run (about 48 h; control channel about 46 h, see above). Times in UTC.
   `sensor_type` is `diy` for all three boxes. `logger` for the test channel is `temp2` (the bag logger).
 - `events.csv`: flashing, resets, the two power interruptions, the neighbour being added and the
-  HPK-05 contact problem (UTC). Bins within ±15 min of an event are dropped.
+  HPK-05 (control) contact problem (UTC). Bins within ±15 min of an event are dropped.
 - The data is 400 Hz and raw: the analysis cuts the 50 Hz mains line out in the frequency domain.
   The few 100 Hz files at the start fall in the skipped first 2 h.
