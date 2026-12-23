@@ -1,0 +1,5 @@
+run,role,weight_start_g,weight_end_g
+2,test healthy (from start),160,159
+2,test rotten (added 2026-12-21),130,
+2,control healthy (from start),158,156
+2,control healthy (added 2026-12-21),152,152

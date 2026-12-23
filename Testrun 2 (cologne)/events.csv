@@ -1,0 +1,9 @@
+time,note
+2026-12-19T15:05:00Z,HPK-04 and HPK-06 flashed to 400 Hz (recording stops 15:02-15:12 UTC)
+2026-12-19T15:14:00Z,HPK-05 flashed to 400 Hz (recording stops 15:11-15:17 UTC)
+2026-12-19T15:25:00Z,all boxes reset over USB to read their boot output
+2026-12-19T15:35:00Z,HPK-04 and HPK-05 reset over USB again
+2026-12-20T21:46:00Z,all boxes: recording stops for under 1 min (not in the run notes; probably a short power interruption)
+2026-12-21T14:52:00Z,neighbour apples added (handling seen 14:52-14:53 UTC on HPK-06 and HPK-05)
+2026-12-22T18:32:00Z,power loss: recording stops on all boxes for about 1 min (18:32-18:33 UTC)
+2026-12-23T12:45:00Z,HPK-05 (test) electrode contact problem starts (lasts until the end of the run)
