@@ -62,7 +62,7 @@ def write_chunk(dev, epoch, mv):
 
 
 for r in range(a.runs):
-    start = BASE + r * 86400
+    start = BASE + r * (int(2 * a.hours // 24) + 1) * 86400   # runs never overlap, whatever --hours is
     nb = start + a.hours * 3600
     end = nb + a.hours * 3600
     site = a.sites[r % len(a.sites)]
