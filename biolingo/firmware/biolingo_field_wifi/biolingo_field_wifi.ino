@@ -1,5 +1,5 @@
 /*
- * biolingo_field_wifi.ino  —  HPK field firmware (Stefan's Biolingo v22 PCB)
+ * biolingo_field_wifi.ino  â€”  HPK field firmware (Stefan's Biolingo v22 PCB)
  * ==================================================================
  * ESP32-S3-WROOM-1 + AD8232 (GPIO4) + SSD1306 OLED (SDA13/SCL12).
  * Records the plant bioelectric signal continuously and pushes complete
@@ -36,7 +36,7 @@
  * HEART MODE (Nov 2026): the AD8232 is an ECG front end, so the box can also
  * record a human heartbeat. The mode is switched at runtime from the server GUI
  * (heartbeat reply "mode":"heart"/"plant") and remembered in flash (NVS).
- * Stored data is the SAME in both modes (100 Hz, notch + LP, absolute mV), so
+ * Stored data is the SAME in both modes (OUTPUT_RATE, absolute mV), so
  * the pipeline does not change; each WAV is tagged with its mode on upload and
  * a switch seals the current chunk so no file mixes the two. Heart mode adds:
  * a 0.5 Hz high-pass (removes breathing/baseline drift) for display + live
@@ -68,7 +68,7 @@ const char* password = WIFI_PASS;
 // Replace the placeholder with the laptop's LAN IP (e.g. from `ipconfig`),
 // and make sure the server listens on SERVER_PORT. Original value was
 // "188.245.247.156" (hpk.biolingo.org).
-#define SERVER_HOST "192.168.178.198"
+#define SERVER_HOST "192.168.178.27"
 #define SERVER_PORT 8080
 #define UPLOAD_PATH "/upload"
 #define STATUS_PATH "/api/heartbeat"
@@ -88,7 +88,10 @@ const char* password = WIFI_PASS;
 
 // A workshop session is a fixed 5-minute protocol (1 silence + 1 eurythmy +
 // 1 silence + 2 cooldown), so one 5-minute chunk == one session.
-#define CHUNK_SECONDS  300
+// DIY 400 Hz (Dec 2026): 75 s chunks, so a chunk stays ~60 KB (same as 300 s
+// at 100 Hz) and fits the WROOM-32 heap. A session is now 4 chunks; End
+// session still flushes the partial tail. v22 / 100 Hz value: 300.
+#define CHUNK_SECONDS   75
 #define QUEUE_DEPTH   120               // slots; actual count set by free memory
 
 // -- Electrode check (advisory only) --
@@ -114,9 +117,12 @@ const int   SAMPLE_RATE        = 400;
 // decimating to 100 Hz puts 50 Hz exactly on Nyquist, the notch and LP must be
 // applied BEFORE storing to avoid aliasing (see Sept 2026 note above).
 // v22 values: OUTPUT_RATE 400, STORE_NOTCH 0, STORE_LOWPASS 0.
-const int   OUTPUT_RATE        = 100;   // DIY: 4x decimation (was 400)
-#define     STORE_NOTCH          1      // DIY: apply the 50 Hz notch before storing (was 0)
-#define     STORE_LOWPASS        1      // DIY: apply the ~21 Hz LP before storing (was 0)
+// DIY Dec 2026: back to the v22 values (400 Hz, raw). No decimation means no
+// aliasing, so the notch is applied offline again; chunk size is kept by
+// shorter chunks (CHUNK_SECONDS 75). 100 Hz setup: 100 / 1 / 1, chunks 300 s.
+const int   OUTPUT_RATE        = 400;   // no decimation
+#define     STORE_NOTCH          0      // raw reading stored, rails visible
+#define     STORE_LOWPASS        0
 const int   SAMPLE_INTERVAL_US = 1000000 / SAMPLE_RATE;       // 2500 exactly
 const int   DECIMATION_FACTOR  = SAMPLE_RATE / OUTPUT_RATE;   // 4 exactly
 static_assert(SAMPLE_RATE % OUTPUT_RATE == 0,
@@ -156,15 +162,19 @@ int   decimationCounter = 0;
 float decimationAccumulator = 0.0;
 
 // =========== HEART MODE (see header) ===========
-// All of this runs on the 100 Hz stream, after decimation.
+// The QRS detector always runs on its own 100 Hz stream (notched value, 4x
+// averaged), independent of OUTPUT_RATE, so its tuning holds at any storage rate.
+const int   HEART_RATE      = 100;                       // detector rate
+const int   HEART_DIV       = SAMPLE_RATE / HEART_RATE;  // 4
+static_assert(SAMPLE_RATE % HEART_RATE == 0, "heart detector rate must divide SAMPLE_RATE");
 const float HEART_HP_ALPHA  = 0.9695;                    // ~0.5 Hz high-pass at 100 Hz
 const int   HEART_LIVE_HZ   = 25;                        // live preview rate in heart mode
 const int   PLANT_LIVE_DIV  = OUTPUT_RATE * 2 / 25;      // 12.5 Hz preview (server default)
 const int   HEART_LIVE_DIV  = OUTPUT_RATE / HEART_LIVE_HZ;
-const int   MWI_N           = OUTPUT_RATE * 8 / 100;     // 80 ms energy integration window
-const uint32_t BEAT_REFRACT = OUTPUT_RATE * 3 / 10;      // 300 ms -> max 200 bpm
-const uint32_t RR_MAX       = OUTPUT_RATE * 2;           // 2 s    -> min 30 bpm
-const uint32_t BEAT_TIMEOUT = OUTPUT_RATE * 3;           // no beat for 3 s -> bpm unknown
+const int   MWI_N           = HEART_RATE * 8 / 100;      // 80 ms energy integration window
+const uint32_t BEAT_REFRACT = HEART_RATE * 3 / 10;       // 300 ms -> max 200 bpm
+const uint32_t RR_MAX       = HEART_RATE * 2;            // 2 s    -> min 30 bpm
+const uint32_t BEAT_TIMEOUT = HEART_RATE * 3;            // no beat for 3 s -> bpm unknown
 const float BEAT_MIN_ENERGY = 4.0;                       // (mV per 20 ms)^2; a flat line is no beat
 const int   RR_N            = 8;                         // median over the last 8 RR intervals
 static_assert(OUTPUT_RATE % HEART_LIVE_HZ == 0, "heart preview must divide OUTPUT_RATE");
@@ -227,7 +237,7 @@ static void heartStep(float mv) {
         while (j >= 0 && s[j] > k) { s[j + 1] = s[j]; j--; } s[j + 1] = k; }
       uint16_t med = s[rrCount / 2], iqr = s[3 * rrCount / 4] - s[rrCount / 4];
       rrStreak = (iqr * 5 <= med) ? rrStreak + 1 : 0;
-      bpm = (rrStreak >= 3) ? (int)roundf(60.0f * OUTPUT_RATE / med) : 0;
+      bpm = (rrStreak >= 3) ? (int)roundf(60.0f * HEART_RATE / med) : 0;
     }
   }
   if (lastBeatN && decN - lastBeatN > BEAT_TIMEOUT) { bpm = 0; rrCount = 0; rrStreak = 0; }
@@ -325,6 +335,13 @@ static void sampleCb(void*) {
   if (lpMv < gateMin) gateMin = lpMv;
   if (lpMv > gateMax) gateMax = lpMv;
 
+  // Heart detector: own 100 Hz stream of the notched value (display/BPM only).
+  static float heartAcc = 0; static int heartCnt = 0;
+  if (heartMode) {
+    heartAcc += lpMv;
+    if (++heartCnt >= HEART_DIV) { heartStep(heartAcc / HEART_DIV); heartAcc = 0; heartCnt = 0; }
+  } else { heartAcc = 0; heartCnt = 0; }
+
 #if STORE_NOTCH
   decimationAccumulator += lpMv;
 #else
@@ -339,8 +356,6 @@ static void sampleCb(void*) {
   if (v >  32767) v =  32767;
   if (v < -32768) v = -32768;
   int16_t sm = (int16_t)v;
-
-  if (heartMode) heartStep(dec);                  // display/BPM only; storage unchanged
 
   portENTER_CRITICAL_ISR(&qSpin);
   Chunk& c = qbuf[qTail];
@@ -736,7 +751,7 @@ void loop() {
   // 10 s (was 30 s): the heartbeat is how the server tells the box to flush its
   // partial chunk on End session, so a shorter interval means the session tail
   // uploads within ~10 s instead of up to 30 s. A heartbeat is a few hundred
-  // bytes — trivial for the phone hotspot, and the boxes only run during use.
+  // bytes â€” trivial for the phone hotspot, and the boxes only run during use.
   if (millis() - lastHb   > 10000) { sendHeartbeat();  lastHb   = millis(); }
   if (millis() - lastLive > 2000 && timeValid) { sendLive(); lastLive = millis(); }
   if (millis() - lastDisp > 1000)  { updateDisplay();  lastDisp = millis(); }
