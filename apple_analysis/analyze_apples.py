@@ -533,12 +533,27 @@ def null_distribution(R, how="trimmed"):
 
 
 def empirical_p(null, obs):
-    """Share of fake events at least as far from 0 as the real one (two-sided), with the usual +1 correction."""
+    """Two-sided rank p-value: where does the real value fall among the fake ones?
+
+    The fake values need not be centred on 0 (an apple can drift on its own), so we do NOT compare distances
+    from 0. Instead we count fake values at or below the real one and at or above it, take the smaller tail,
+    double it (two-sided) and apply the usual +1 correction. p is capped at 1."""
     v = np.asarray(null, float)
     v = v[np.isfinite(v)]
     if len(v) == 0 or not np.isfinite(obs):
         return np.nan
-    return float((np.sum(np.abs(v) >= abs(obs) - 1e-12) + 1) / (len(v) + 1))
+    lo = np.sum(v <= obs + 1e-12) + 1
+    hi = np.sum(v >= obs - 1e-12) + 1
+    return float(min(1.0, 2 * min(lo, hi) / (len(v) + 1)))
+
+
+def null_percentile(null, obs):
+    """Share of fake values below the real one (0 % = lower than every fake value, 100 % = higher than all)."""
+    v = np.asarray(null, float)
+    v = v[np.isfinite(v)]
+    if len(v) == 0 or not np.isfinite(obs):
+        return np.nan
+    return float(100 * np.mean(v < obs))
 
 
 # ------------------------------------------------------------- spectrograms
@@ -768,6 +783,7 @@ def main():
                 rec[f"null_p_{m}"] = empirical_p(v, did[m])
                 rec[f"null_sd_{m}"] = float(np.nanstd(v, ddof=1)) if np.isfinite(v).sum() > 1 else np.nan
                 rec[f"null_mean_{m}"] = float(np.nanmean(v)) if np.isfinite(v).any() else np.nan
+                rec[f"null_pct_{m}"] = null_percentile(v, did[m])
             rec["null_n"] = int(len(N))
             adj = holm([rec[f"null_p_{m}"] for m in SECONDARY])
             for m, p in zip(SECONDARY, adj):
@@ -870,10 +886,11 @@ def main():
                 f"delta {r['level']:+.3f} (x{10 ** r['level']:.2f})   dummy {r['dummy_level']:+.3f}")
         if not a.no_null:
             line += (f"   fake-time p = {r['null_p_level']:.3f} (null mean {r['null_mean_level']:+.3f},"
-                     f" SD {r['null_sd_level']:.3f}, {int(r['null_n'])} fake times)")
+                     f" SD {r['null_sd_level']:.3f}, real value above {r['null_pct_level']:.0f} % of {int(r['null_n'])} fake times)")
         P(line)
     if not a.no_null:
-        P("  fake-time p = share of fake event times with a delta at least as far from 0. Fake events are placed every")
+        P("  fake-time p = two-sided rank p: where the real delta falls among the fake ones (smaller tail x 2, +1")
+        P("  correction). The fake values need not be centred on 0, so read it with the null mean. Fake events are placed every")
         P("  30 min inside the real before phase and inside the real after phase (each split on its own, >= 6 h from")
         P("  its ends), so no fake period contains the real event. Fake periods are shorter than the real ones and")
         P("  overlap heavily, so this is a rough guide, not a test. A single run is never confirmatory.")
@@ -965,7 +982,7 @@ def main():
         P("  none found")
     P("")
     if S["site"].nunique() > 1:
-        P("RESULTS PER SITE (primary measure; check that the sites agree in direction before pooling)")
+        P("RESULTS PER SITE (primary measure; all runs are pooled above whatever the sites show, rule fixed in advance)")
         for site, gs in S.groupby("site"):
             rs = run_level(gs["level"])
             P(f"  {site}: runs {rs['n']}   mean delta {rs['mean']:+.3f}   per run: "

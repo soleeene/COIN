@@ -80,12 +80,15 @@ python analyze_apples.py --data "Testrun 1 (cologne)" --design "Testrun 1 (colog
   noise). The dummy's own change should be near 0; if it moves more than `--dummy-qc`, the report warns.
 - **Fake event times (within one run):** the same delta is computed at fake event times every 30 minutes,
   placed inside the real before phase and inside the real after phase (each on its own, at least 6 h from its ends),
-  so no fake period contains the real event. The share of fake deltas at least as far from 0 as the real one is the
-  "fake-time p". The fake periods are shorter than the real ones and overlap heavily, so this is a **rough guide,
+  so no fake period contains the real event. The "fake-time p" is a two-sided rank p: where the real delta falls
+  among the fake ones (smaller tail doubled, +1 correction). It does not assume the fake values are centred on 0,
+  because an apple can drift relative to the other on its own; the report also shows the null mean and the share of
+  fake values below the real one. The fake periods are shorter than the real ones and overlap heavily, so this is a **rough guide,
   not a test**. Also look at the null mean: if it is far from 0, the apples drift relative to each other on their own.
 - **Across runs:** each run gives one delta. The sign-flip test asks how often a mean this large appears if each
   run's sign were random. With n runs its smallest possible p is 2 / 2^n, so **at least 6 runs** are needed to reach
-  p < 0.05. Results per site are shown first when there is a `site` column; pool only if the sites agree in direction.
+  p < 0.05. Results per site are shown when there is a `site` column, and all runs are always pooled as well (rule fixed in
+  advance, so the pooling decision does not depend on the results).
 - **Secondary measures** (Holm-adjusted over the three): trend change (slope per hour), pattern change (how much the
   mix of slow and fast wiggles across 0.5-20 Hz moved, overall level removed), and level change in 5-20 Hz.
   Exploratory: jumpiness (depends on window length) and the band sweep.
