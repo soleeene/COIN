@@ -108,3 +108,23 @@ python analyze_apples.py --data "Testrun 1 (cologne)" --design "Testrun 1 (colog
 ## Locking
 Before analysing Run 2: agree on `PRIMARY_BAND` (and the other settings), then write the date into
 `PRIMARY_LOCKED_ON` at the top of `analyze_apples.py`. The report warns until this is done.
+
+## Runs recorded at different sample rates (Testrun 2 onward)
+
+Testrun 1 boxes filtered on the box (low-pass `y = 0.25x + 0.75y_prev`, 8-sample moving-average mains notch,
+mean of 4 samples) and stored 100 Hz. From Testrun 2 the boxes store the **raw 400 Hz** reading. By default
+(`--match-box-filter`) raw 400 Hz files get exactly that chain in software (causal, like the box), so every run is
+analysed at 100 Hz with the same filter and band powers mean the same thing across runs. Checked against the
+firmware equations: gain 0.95 at 5 Hz, 0.81 at 10 Hz, 0.48 at 20 Hz, 0.35 at 25 Hz, 0 at 50 Hz, in both.
+`--no-match-box-filter` analyses raw files as they are. `sample_rates.csv` lists how many files came at each rate.
+
+**Channel end times.** If one channel's `end_utc` (or `start_utc`) in `design.csv` differs, e.g. because it lost
+contact near the end, the whole run is cut to the time when all channels are recorded (latest start to earliest
+end), so the channels always cover the same windows.
+
+## Blind mode (`--blind`)
+
+For confirmatory runs analysed before the plan is locked: the full analysis runs into `<out>/sealed/` with its
+console output captured, and the outcome numbers go to `<out>/results_sealed.json`. Only a data-quality report is
+printed and written to `<out>/qc_report.txt`: files per sample rate, windows used and dropped per channel and why,
+saturation, and the dummy's own quality check. Do not open `sealed/` or `results_sealed.json` until the plan is locked.

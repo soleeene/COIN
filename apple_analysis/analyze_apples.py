@@ -135,6 +135,49 @@ def read_wav(path):
     return fs, x
 
 
+# ------------------------------------------------- match the box's own filter
+# Testrun 1 boxes filtered on the box and stored 100 Hz. From Testrun 2 the boxes store the RAW 400 Hz reading.
+# To make band powers mean the same thing in every run, raw files get the SAME chain in software, copied from the
+# firmware (biolingo/firmware/biolingo_field_wifi/biolingo_field_wifi.ino, branch feature/heart-mode, 100 Hz build):
+#   1. one-pole low-pass       y[n] = 0.25*x[n] + 0.75*y[n-1]           (LP_ALPHA = 0.25, "~21 Hz")
+#   2. mains notch             moving average over 8 samples (one 50 Hz period at 400 Hz), nulls at 50, 100, 150 Hz
+#   3. 4x decimation           mean of each block of 4 samples -> 100 Hz
+# All three are causal, exactly as on the box (the box cannot look ahead). We copy the causal version on purpose:
+# a zero-phase version would have a different (squared) gain and would no longer match Testrun 1. Phase does not
+# matter for band power. Each file starts the low-pass at its first sample's value (steady state), so the start-up
+# transient lasts only a few samples (the low-pass settles in ~4 samples = 10 ms; the notch fills in 8).
+BOX_LP_ALPHA = 0.25
+BOX_RAW_FS = 400
+BOX_OUT_FS = 100
+
+
+def box_filter_coeffs():
+    """(b, a) of low-pass + 8-point moving average at 400 Hz, as one filter (for the frequency check)."""
+    b_lp, a_lp = np.array([BOX_LP_ALPHA]), np.array([1.0, -(1.0 - BOX_LP_ALPHA)])
+    b_ma = np.ones(BOX_RAW_FS // 50) / (BOX_RAW_FS // 50)
+    return np.convolve(b_lp, b_ma), a_lp
+
+
+def apply_box_filter(x, fs):
+    """Raw int16 readings (mV x10) at 400 Hz -> (filtered float32 at 100 Hz, rail mask at 100 Hz).
+    A 100 Hz output sample counts as railed if any of its 4 raw readings was railed, so the saturation check
+    still sees rails after filtering."""
+    if fs != BOX_RAW_FS:
+        raise ValueError(f"box filter is defined for {BOX_RAW_FS} Hz input, got {fs} Hz")
+    xf = x.astype(np.float64)
+    rail = (x >= RAIL_HI) | (x <= RAIL_LO)
+    b_lp, a_lp = np.array([BOX_LP_ALPHA]), np.array([1.0, -(1.0 - BOX_LP_ALPHA)])
+    zi = signal.lfilter_zi(b_lp, a_lp) * xf[0]
+    y, _ = signal.lfilter(b_lp, a_lp, xf, zi=zi)
+    n_ma = BOX_RAW_FS // 50
+    y = signal.lfilter(np.ones(n_ma) / n_ma, [1.0], np.concatenate([np.full(n_ma - 1, y[0]), y]))[n_ma - 1:]
+    k = BOX_RAW_FS // BOX_OUT_FS
+    n = (len(y) // k) * k
+    out = y[:n].reshape(-1, k).mean(axis=1)
+    rail_out = rail[:n].reshape(-1, k).any(axis=1)
+    return out.astype(np.float32), rail_out
+
+
 # ---------------------------------------------------------------- features
 def bin_features(t0, arr, fs, a):
     """Band powers of one window. arr is float32 with NaN for missing samples."""
@@ -198,6 +241,7 @@ def bin_features(t0, arr, fs, a):
 def load_device(files, a):
     """All windows of one device, aligned to a common epoch grid (window k covers k*bin ... (k+1)*bin)."""
     rows, buf, spectra, hold = [], {}, {}, {}
+    raw_rates = {}                                       # original sample rate -> number of files
     L = lambda fs: int(round(a.bin_seconds * fs))
 
     def finalize(b):
@@ -211,6 +255,13 @@ def load_device(files, a):
 
     for epoch, path in files:
         fs, x = read_wav(path)
+        fs_raw = fs
+        if a.match_box_filter and fs == BOX_RAW_FS:      # raw file: apply the box's own chain, now 100 Hz
+            xf, rail = apply_box_filter(x, fs)
+            xf[rail] = RAIL_HI                           # keep rails visible to the saturation check
+            x, fs = xf, BOX_OUT_FS
+        raw_rates.setdefault(fs_raw, 0)
+        raw_rates[fs_raw] += 1
         n = len(x)
         b0 = int(np.floor(epoch / a.bin_seconds))
         for b in [k for k in buf if k < b0]:   # nothing later can reach these windows
@@ -233,7 +284,9 @@ def load_device(files, a):
             i = j
     for b in sorted(buf):
         finalize(b)
-    return pd.DataFrame(rows), spectra, hold.get("f")
+    df = pd.DataFrame(rows)
+    df.attrs["raw_rates"] = raw_rates
+    return df, spectra, hold.get("f")
 
 
 # ------------------------------------------------------------------- design
@@ -632,6 +685,14 @@ def main():
                          "if needed, and slow bands the window cannot resolve are skipped (lowest usable ~2 / segment).")
     ap.add_argument("--box-notch", dest="box_notch", action="store_true",
                     help="also smooth 400 Hz data with a moving average over one 50 Hz period (old behaviour).")
+    ap.add_argument("--match-box-filter", dest="match_box_filter", action="store_true", default=True,
+                    help="raw 400 Hz files get the box's own low-pass + 50 Hz notch + 4x decimation in software, so "
+                         "they match runs filtered on the box (default on)")
+    ap.add_argument("--no-match-box-filter", dest="match_box_filter", action="store_false",
+                    help="analyse raw 400 Hz files as they are (band powers then differ from 100 Hz runs)")
+    ap.add_argument("--blind", action="store_true",
+                    help="data-quality outputs only: full results go to <out>/sealed/ and <out>/results_sealed.json "
+                         "and are not printed. Use this for confirmatory runs before the plan is locked.")
     ap.add_argument("--climate", default=None, help="CSV: time, sensor, temp_c, humidity")
     ap.add_argument("--weights", default=None, help="CSV: run, role, weight_start_g, weight_end_g")
     ap.add_argument("--min-coverage", type=float, default=0.95)
@@ -640,7 +701,57 @@ def main():
     ap.add_argument("--exclude-event-hours", type=float, default=1.0, help="around the neighbour being added")
     ap.add_argument("--exclude-events-min", type=float, default=15.0, help="around logged touches")
     a = ap.parse_args()
+    if a.blind:
+        return blind_run(a)
+    return analyse(a)
 
+
+def blind_run(a):
+    """--blind: run the full analysis into <out>/sealed/ with its console output captured (not shown), then
+    print and write ONLY data-quality information. The outcome stays sealed until the plan is locked."""
+    import contextlib
+    import io
+    import json
+    real = Path(a.out)
+    sealed = real / "sealed"
+    sealed.mkdir(parents=True, exist_ok=True)
+    a.out = str(sealed)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        analyse(a)
+    (sealed / "console.txt").write_text(buf.getvalue(), encoding="utf-8")
+    S = pd.read_csv(sealed / "runs_summary.csv")
+    (real / "results_sealed.json").write_text(S.to_json(orient="records", indent=1), encoding="utf-8")
+    D = pd.read_csv(sealed / "dropped.csv")
+    W = pd.read_csv(sealed / "windows.csv")
+    rates = pd.read_csv(sealed / "sample_rates.csv")
+    lines = []
+    P = lines.append
+    P("BLIND DATA-QUALITY REPORT (outcome sealed in sealed/ and results_sealed.json; do not open before locking)")
+    P("")
+    P("Files per original sample rate (raw 400 Hz files get the box filter and become 100 Hz):")
+    P(rates.to_string(index=False))
+    P("")
+    P("Windows per channel (shared exclusions: a window dropped on one channel is dropped on all):")
+    P(D.to_string(index=False))
+    P("")
+    P("Window flags per channel (all recorded windows, before cutting to the run):")
+    P(W.groupby(["run", "condition"])["flag"].value_counts().unstack(fill_value=0).to_string())
+    P("")
+    if "sat_frac" in W:
+        P("Saturated share per channel (median / max over windows):")
+        P(W.groupby(["run", "condition"])["sat_frac"].agg(["median", "max"]).round(4).to_string())
+        P("")
+    qc = S[["run", "dummy_level"]].copy()
+    qc["warning"] = np.where(qc["dummy_level"].abs() > a.dummy_qc, f"> {a.dummy_qc:g}: check the setup", "ok")
+    P(f"Dummy's own before/after change (primary band, log10; quality check, warning above {a.dummy_qc:g}):")
+    P(qc.to_string(index=False))
+    text = "\n".join(lines)
+    (real / "qc_report.txt").write_text(text, encoding="utf-8")
+    print(text)
+
+
+def analyse(a):
     # slow bands: a window can only resolve slow rhythms if it holds at least 2 Welch segments of the slow length
     a.slow_seg_eff = min(a.slow_segment_s, a.bin_seconds / 2)
     if a.slow_seg_eff < a.slow_segment_s:
@@ -668,12 +779,16 @@ def main():
 
     # 1. features per device
     cache, spectra, freqs = {}, {}, {}
+    rate_rows = []
     for dev in sorted(design["device"].unique()):
         if dev not in files:
             print(f"WARNING: no files found for device '{dev}'", file=sys.stderr)
             continue
         print(f"reading {dev}: {len(files[dev])} files")
         cache[dev], spectra[dev], freqs[dev] = load_device(files[dev], a)
+        for fs_raw, n_files in sorted(cache[dev].attrs.get("raw_rates", {}).items()):
+            rate_rows.append({"device": dev, "original_hz": fs_raw, "files": n_files,
+                              "analysed_at_hz": BOX_OUT_FS if (a.match_box_filter and fs_raw == BOX_RAW_FS) else fs_raw})
 
     # 2. windows table per run and device
     parts = []
@@ -691,6 +806,7 @@ def main():
             f["room_temp_c"] = climate_on_grid(clim, "room", tc, "temp_c")
         f["hours"] = (f.t_epoch - r["start"]) / 3600
         parts.append(f)
+    pd.DataFrame(rate_rows).to_csv(out / "sample_rates.csv", index=False)
     if not parts:
         sys.exit("no data matched the design file")
     W = pd.concat(parts, ignore_index=True)
@@ -703,7 +819,17 @@ def main():
     runs, phase_parts, drop_rows, jrows, nulls, robust_rows, S_rows = {}, [], [], [], {}, [], []
     for run in sorted(design["run"].unique()):
         drows = design[design.run == run]
-        rrow = drows.iloc[0]
+        rrow = drows.iloc[0].copy()
+        # channels may have their own start/end (e.g. one channel lost contact near the end). Exclusions are
+        # shared, so the run only covers the time when ALL channels are recorded: latest start to earliest end.
+        rrow["start"], rrow["end"] = drows["start"].max(), drows["end"].min()
+        if drows["nb"].nunique() > 1:
+            print(f"WARNING: run {run}: channels give different neighbour times; using the first row's.",
+                  file=sys.stderr)
+        if drows["start"].nunique() > 1 or drows["end"].nunique() > 1:
+            print(f"NOTE: run {run}: channel start/end times differ; the run is cut to "
+                  f"{pd.to_datetime(rrow['start'], unit='s', utc=True):%Y-%m-%d %H:%M}–"
+                  f"{pd.to_datetime(rrow['end'], unit='s', utc=True):%Y-%m-%d %H:%M} UTC on all channels.")
         R = Run(W[W.run == run], rrow, a, events, event_ends)
         runs[run] = R
         sb, sa = R.phases(R.nb)
