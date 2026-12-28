@@ -4,8 +4,8 @@ Question: does a healthy apple's signal change when a rotten apple is added next
 compared with adding a healthy apple? Three channels run in parallel (dummy, control, test),
 about 48 h before and 48 h after the neighbour is added.
 
-This is **analysis plan v1** (see the Methods section of the report). It was chosen using Testrun 1 only.
-Testrun 1 is a pilot; the plan must be locked (`PRIMARY_LOCKED_ON`) before Run 2 and later runs are analysed.
+The analysis is **exploratory**: every measure is reported side by side, with an effect size and an interval,
+and none is singled out as "the" outcome. Two test runs cannot confirm anything (see "Across runs" below).
 
 ## Files
 - `analyze_apples.py`: the analysis.
@@ -39,10 +39,14 @@ Use at least 24 hours per phase so the fake-event check has enough room (it need
    - optional `site` (e.g. `germany`, `switzerland`) and `logger` (the climate logger in that bag).
 3. Optional files (see the `*_example.csv` templates):
    - `events.csv`: `time` (UTC) and `note` for every bag opening or touch; add `end` to drop a whole stretch
-     (e.g. lost electrode contact). Everything near an event is left out on all channels.
+     (e.g. lost electrode contact). Everything near an event is left out on all channels. Optional `kind`:
+     `handling`, `restart`, `contact`, `touch` or `note`. **Segment rule** (default): the after phase ends at the
+     first logged `restart` or `contact` event after the neighbour; a run with under 12 h left is flagged.
+     `--full-run` turns the rule off.
    - `climate.csv`: `time` (UTC), `sensor`, `temp_c`, `humidity`.
    - `weights.csv`: `run`, `role`, `weight_start_g`, `weight_end_g`.
-4. Run (about one minute for a four-day run):
+4. Run (about one minute for a four-day 100 Hz run, a few minutes for a raw 400 Hz run). `--data` and `--events`
+   take several paths, so two runs can be analysed together; `--version-label` is written into the output tables.
 ```
 python analyze_apples.py --data "Testrun 1 (cologne)" --design "Testrun 1 (cologne)/design.csv" --events "Testrun 1 (cologne)/events.csv" --climate "Testrun 1 (cologne)/climate.csv" --weights "Testrun 1 (cologne)/weights.csv" --out results
 ```
@@ -57,14 +61,24 @@ python analyze_apples.py --data "Testrun 1 (cologne)" --design "Testrun 1 (colog
 | A window failing a check on one channel | dropped on that channel only | **dropped on all channels** |
 | Within one run | nothing | **fake event times** give a rough null and p |
 | Across runs | t-test | **sign-flip permutation test** + mean and 95 % CI (t-test still shown) |
-| Other measures | 2-5 Hz band, sweep | **3 secondary measures** (trend, pattern, 5-20 Hz level), Holm-adjusted; jumpiness and sweep exploratory |
-| Robustness | a few lines | **pre-specified checks** for every run (`robustness.csv`) |
+| Other measures | 2-5 Hz band, sweep | **all side by side**: level 0.5-2, 2-5, 5-20 Hz (noise check), trend, tilt, pattern, jumpiness, noise index; Holm over 0.5-2, 2-5, trend, tilt, pattern |
+| Effect sizes | delta only | delta, ratio, **null-based 95 % interval**, z, rank p (`effects.csv`) |
+| Robustness | a few lines | **checks for every run, each with its own fake-event null**, BH-adjusted (`robustness.csv`) |
+| Contact problems | event log only | also **found in the signal** (DC, noise index, 50 Hz, SD; `contact_events.csv`) |
 
 ## What you get
 - `report.txt`: everything below in plain text, with automatic warnings
 - `runs_summary.csv`: one row per run: every measure, per channel and test minus control, plus the fake-time p-values
 - `null_run_<id>.csv` and `null_run_<id>.png`: the measures at every fake event time
-- `robustness.csv`: the primary measure under each pre-specified check
+- `effects.csv`: one row per run and measure: delta, ratio, null-based 95 % interval (lo, hi), z, p, null mean and SD,
+  number of fake times, and whether p is the smallest possible
+- `robustness.csv`: level 0.5-2 and 2-5 Hz under each check, each with its own fake-event null (p, BH-adjusted p)
+- `contact_events.csv`: contact/electrode problems found in the signal, and whether the event log explains them
+- `event_shifts.csv`: how far each logged event moved test minus control (3 h after minus 3 h before), against
+  ordinary times
+- `changepoints.csv`: change points in test minus control (2-5 Hz, 30-min medians), found without the event time
+- `divergence.csv`: hour by hour after the neighbour; time to divergence is in the report
+- `sweep_per_run.csv`: the sweep per run with fake-time p and BH-adjusted p
 - `dropped.csv`: per run and channel, windows expected, never recorded, dropped (gaps, saturation, another channel
   failed), left out on purpose, and used
 - `jumps.csv`: sudden level changes in the primary band, whether another channel saw them, whether an event explains them
@@ -73,8 +87,15 @@ python analyze_apples.py --data "Testrun 1 (cologne)" --design "Testrun 1 (colog
 - `run_<id>.png`: each channel's own signal over the run; `spectrogram_run_<id>.png`; `summary.png`
 
 ## How to read it
-- **Primary measure:** delta = (test after - test before) - (control after - control before), on log10 band power
-  in 2-5 Hz, using trimmed means. +0.30 means the test apple's power grew about 2x more than the control's.
+- **Measures:** delta = (test after - test before) - (control after - control before), on log10 values, using
+  trimmed means. +0.30 means the test apple's power grew about 2x more than the control's. Bands: **0.5-2 Hz** (the
+  only band clearly above the boxes' noise floor), **2-5 Hz** (pilot band, close to the floor), **5-20 Hz** (noise
+  check: at the floor, so it follows the electronics). **Tilt** = log 2-5 Hz minus log 10-20 Hz: a pure change in
+  gain or contact cancels out. **Noise index** = the boxes' own floor (raw 400 Hz: 105-195 Hz before the filter;
+  100 Hz runs: 35-45 Hz). If the noise index moves as much as a band, the change is in the electrodes or
+  electronics, not the apple; `band / noise` is a robustness row.
+- **Effect sizes:** the interval is the real delta with the spread seen at fake event times put around it
+  (obs - 97.5 % and obs - 2.5 % quantiles of null - null mean). z = (delta - null mean) / null SD.
 - **Why the dummy is not subtracted:** in test minus control it cancels exactly, (T - D) - (C - D) = T - C. For
   single-channel measures it only adds the dummy's own noise (in Testrun 1 the dummy had the most window-to-window
   noise). The dummy's own change should be near 0; if it moves more than `--dummy-qc`, the report warns.
@@ -86,28 +107,32 @@ python analyze_apples.py --data "Testrun 1 (cologne)" --design "Testrun 1 (colog
   fake values below the real one. The fake periods are shorter than the real ones and overlap heavily, so this is a **rough guide,
   not a test**. Also look at the null mean: if it is far from 0, the apples drift relative to each other on their own.
 - **Across runs:** each run gives one delta. The sign-flip test asks how often a mean this large appears if each
-  run's sign were random. With n runs its smallest possible p is 2 / 2^n, so **at least 6 runs** are needed to reach
-  p < 0.05. Results per site are shown when there is a `site` column, and all runs are always pooled as well (rule fixed in
+  run's sign were random. With n runs its smallest possible p is 2 / 2^n: with **2 runs it cannot go below 0.5**,
+  and **at least 6 runs** are needed to reach p < 0.05 (realistically 8-12). Runs get equal weight; a t-interval is
+  shown only from 3 runs. Results per site are shown when there is a `site` column, and all runs are always pooled as well (rule fixed in
   advance, so the pooling decision does not depend on the results).
-- **Secondary measures** (Holm-adjusted over the three): trend change (slope per hour), pattern change (how much the
-  mix of slow and fast wiggles across 0.5-20 Hz moved, overall level removed), and level change in 5-20 Hz.
-  Exploratory: jumpiness (depends on window length) and the band sweep.
-- **Robustness checks**, always reported: plain mean, median, first and second half of the after phase, after phase
-  starting 6 h after the event, before phase ending 1.5 h before the last unexplained single-channel jump, and
-  1.5 h around every such jump left out. If these disagree with the main line, the result is not robust.
+- **Multiple testing:** Holm over the family level 0.5-2, level 2-5, trend, tilt, pattern (per run). 5-20 Hz and the
+  noise index are checks, jumpiness and the sweep are exploratory. Robustness and sweep rows are descriptive with
+  Benjamini-Hochberg p. The report gives the total number of p-values.
+- **Robustness checks**, always reported, each with its own fake-event null: plain mean, median, first and second
+  half of the after phase, after phase starting 6 h after the event, before phase ending 1.5 h before the last
+  unexplained single-channel jump, 1.5 h around every such jump left out, equal 12 h windows either side (noted when
+  fewer than 60 fake times fit), night only (22-06 Europe/Zurich), band / noise index, interference lines removed,
+  fake events at the same clock time (+/- 1 h), and 30 min around unexplained contact events left out.
+- **Contact events found in the signal:** a DC step over 3 mV, a noise-index step over x1.5, a 50 Hz pickup step over
+  x3 (raw runs) or a window with SD over 10x the median; 30-min medians either side. Unexplained ones are not removed
+  from the main analysis, only in one robustness row.
 - **Sudden jumps:** the detector looks for lasting steps of at least 1.4x within an hour in the primary band. It runs on
   every window that passed the quality checks, including windows left out on purpose. A jump on one apple channel with
   nothing in the event log can fake or hide an effect.
 - **Slow bands (below 0.5 Hz):** a 60 s window cannot resolve rhythms slower than about one per 15 s, so
   0.01-0.03 Hz is skipped and 0.03-0.1 Hz is rough (the report says which). Use `--bin-seconds 300` to look at them.
-- **Bands above 20 Hz:** the DIY boards low-pass at about 21 Hz, so these carry little.
+- **Bands above 20 Hz:** the DIY boards' low-pass has half power at about 14 Hz and is about -6 dB at 20 Hz, so
+  these carry little.
 - **Mains hum:** 50 Hz and harmonics (plus or minus 1.5 Hz) are cut out of every band.
 - **Climate:** if the test and control bags changed differently (more than 1 degree or 10 % humidity) the report warns.
-  Bags without a logger show "no logger".
-
-## Locking
-Before analysing Run 2: agree on `PRIMARY_BAND` (and the other settings), then write the date into
-`PRIMARY_LOCKED_ON` at the top of `analyze_apples.py`. The report warns until this is done.
+  Bags without a logger show "no logger". A temperature reading more than 5 C away from both neighbours is dropped
+  as a logger glitch and listed in the report.
 
 ## Runs recorded at different sample rates (Testrun 2 onward)
 
@@ -124,7 +149,7 @@ end), so the channels always cover the same windows.
 
 ## Blind mode (`--blind`)
 
-For confirmatory runs analysed before the plan is locked: the full analysis runs into `<out>/sealed/` with its
+For runs analysed before the team has agreed what to look at: the full analysis runs into `<out>/sealed/` with its
 console output captured, and the outcome numbers go to `<out>/results_sealed.json`. Only a data-quality report is
 printed and written to `<out>/qc_report.txt`: files per sample rate, windows used and dropped per channel and why,
-saturation, and the dummy's own quality check. Do not open `sealed/` or `results_sealed.json` until the plan is locked.
+saturation, and the dummy's own quality check. Do not open `sealed/` or `results_sealed.json` before that.
