@@ -12,38 +12,44 @@ Design (per run): three channels recorded in parallel, each in its own bag.
   test     healthy apple alone, then a rotten neighbour is added
 Phase "before" = before the neighbour is added, "after" = after (about 48 h + 48 h).
 
-What this script does (analysis plan v1, see the Methods section of the report)
+What this script does (exploratory analysis; every measure is reported side by side, none is "locked")
   1. Reads the 5-minute WAV chunks written by the Biolingo server and cuts every
-     channel into short windows on a common time grid (default 60 s).
-  2. For each window computes band power (Welch PSD, log10) in many bands.
+     channel into short windows on a common time grid (default 60 s). Raw 400 Hz files get the box's own
+     filter in software first (half power at about 14 Hz, about -6 dB at 20 Hz, 50 Hz notch, 4x decimation).
+  2. For each window computes band power (Welch PSD, log10) in many bands, a noise index (raw 400 Hz: mean PSD
+     105-195 Hz without +/-2 Hz at 100 and 150 Hz, before the filter; 100 Hz runs: 35-45 Hz), the DC level and
+     the 50 Hz pickup.
   3. Drops windows that are saturated or have gaps. A window that fails on ANY
      channel is dropped on ALL channels of that run, so the channels always cover
      the same time. Settling time, the hour either side of the neighbour, and
-     logged events are left out on all channels too.
-  4. PRIMARY measure, per run: difference-in-differences of the 10-90 % trimmed
-     mean of log10 band power in the primary band:
+     logged events are left out on all channels too. Segment rule (default; --full-run turns it off): the after
+     phase ends at the first logged restart or contact event (events "kind" column); runs with under 12 h after
+     the neighbour are flagged.
+  4. Measures, per run, all as difference-in-differences of log10 values (10-90 % trimmed mean per phase):
          delta = (test after - test before) - (control after - control before)
+     level 0.5-2 Hz, level 2-5 Hz, level 5-20 Hz (noise check: at the boxes' noise floor), trend, tilt
+     (log 2-5 minus log 10-20 Hz), pattern, jumpiness (exploratory) and the noise index itself.
      The dummy is NOT subtracted: in test minus control it cancels exactly,
-     (T - D) - (C - D) = T - C, and for single-channel measures it only adds the
-     dummy's own noise. The dummy's own before/after change is a quality check.
+     (T - D) - (C - D) = T - C. The dummy's own before/after change is a quality check.
   5. Within one run: the same delta at many FAKE event times (every 30 min, placed
      inside the real before phase and inside the real after phase, >= 6 h from the
      ends of each, so no fake period contains the real event) gives a null
-     distribution and an empirical p. The fake periods are shorter than the real
-     ones and overlap heavily, so this is a rough guide, not a test.
-  6. Across runs: one delta per run; mean with 95 % CI and an exact sign-flip
-     permutation test (the run is the unit, not the window).
-  7. Three pre-specified SECONDARY measures (trend change, pattern change, level
-     in the secondary band), Holm-adjusted; exploratory jumpiness and a band sweep.
-  8. Pre-specified robustness checks reported for every run.
-
-The PRIMARY band and statistic are fixed below. Decide them BEFORE analysing the
-confirmatory runs and do not change them after looking at data.
+     distribution: rank p, z, and a null-based 95 % interval (effects.csv). The fake periods are shorter than
+     the real ones and overlap heavily, so this is a rough guide, not a test. Holm over the family
+     0.5-2, 2-5, trend, tilt, pattern; everything else is descriptive (robustness and sweep rows: BH-adjusted).
+  6. Across runs: equal weight per run; t-interval only from 3 runs; exact sign-flip test (with 2 runs its
+     p cannot go below 0.5).
+  7. Robustness rows, each with its own fake-event null: statistic, halves of the after phase, later start,
+     jumps left out, equal 12 h windows, night only, band / noise, interference lines removed, time-of-day
+     matched fakes, unexplained contact events left out.
+  8. Contact events found in the signal (DC, noise index, 50 Hz, SD), event-size table, change points
+     (ruptures) and time to divergence.
 
 Input
   --data    folder with the server's files (<device>/<device>_<UTC>_<epoch>.wav)
   --design  CSV, one row per run x device (see design_example.csv)
-  --events  optional CSV with a column "time" (UTC) and optionally "note": bag openings, touches.
+  --events  optional CSV(s) with a column "time" (UTC), optionally "note" and "kind" (handling / restart /
+            contact / touch / note): bag openings, touches, restarts.
             Windows within --exclude-events-min of an event are dropped on all channels. An optional "end"
             column (UTC) turns a row into a time window (e.g. lost electrode contact): every window from
             time to end, plus the same margin, is dropped on all channels.
@@ -53,7 +59,8 @@ Input
   The design file may also have a "site" column (e.g. switzerland / germany): results are then shown per site.
 
 Output (in --out)
-  report.txt, windows.csv, runs_summary.csv, null_run_<id>.csv, robustness.csv, sweep.csv, dropped.csv,
+  report.txt, windows.csv, runs_summary.csv, effects.csv, null_run_<id>.csv, robustness.csv, sweep.csv,
+  sweep_per_run.csv, contact_events.csv, event_shifts.csv, changepoints.csv, divergence.csv, dropped.csv,
   jumps.csv, run_<id>.png, null_run_<id>.png, spectrogram_run_<id>.png, summary.png, sweep.png
 """
 import argparse
@@ -66,15 +73,26 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import signal, stats
-from scipy.ndimage import uniform_filter1d
+from scipy.ndimage import median_filter, uniform_filter1d
 
-# ----- PRIMARY measure: fix before analysing the confirmatory runs ---------
-# The team must CONFIRM the primary band before locking. 2-5 Hz was chosen on Testrun 1 because it varies about
-# half as much by chance as 5-20 Hz (spread at fake event times), and the August pilot also found 2-5 Hz best.
-# 5-20 Hz (the earlier default) is kept as a secondary measure for continuity.
-PRIMARY_BAND = (2.0, 5.0)        # Hz
-SECONDARY_BAND = (5.0, 20.0)     # Hz, secondary level measure
-PRIMARY_LOCKED_ON = "not locked yet"   # e.g. "2027-01-05, chosen from Testrun 1, before Run 2 was analysed"
+# ----- bands and measures ---------------------------------------------------
+# EXPLORATORY FRAMING (team decision, Dec 2026): every measure is reported side by side; none is singled out.
+# Bands are listed in this order:
+#   0.5-2 Hz  the only band clearly above the boxes' noise floor (verified on Testrun 2 raw data, Dec 2026)
+#   2-5 Hz    the band Peter's August pilot found most discriminating; kept for continuity
+#   5-20 Hz   NOISE CHECK: at the boxes' own noise floor (0.97-1.06x floor), so it tracks electronics, not fruit
+LEVEL_BANDS = [(0.5, 2.0), (2.0, 5.0), (5.0, 20.0)]
+PRIMARY_BAND = (2.0, 5.0)        # Hz: the band used for jump detection, run plots and the old "level" column
+SECONDARY_BAND = (5.0, 20.0)     # Hz (kept for older scripts; now the noise-check band)
+TILT_BANDS = ((2.0, 5.0), (10.0, 20.0))   # tilt = log(2-5) - log(10-20): a pure gain change cancels out
+NOISE_RAW_HZ = (105.0, 195.0)    # noise index from raw 400 Hz data (flat floor, no biology possible)
+NOISE_RAW_EXCL = (100.0, 150.0)  # +/- 2 Hz left out around these (mains harmonics)
+NOISE_100_HZ = (35.0, 45.0)      # noise index for runs stored at 100 Hz (attenuated by the box filter; changes
+                                 # within a channel are still valid)
+LINE_SPIKE = 1.6                 # interference-line removal: PSD bins > 1.6x their 9-bin running median
+CLIMATE_GLITCH_C = 5.0          # a temperature reading this far from both neighbours is dropped as a glitch
+SEGMENT_KINDS = ("restart", "contact")   # segment rule: the after phase ends at the first such logged event
+SEGMENT_MIN_AFTER_H = 12.0       # flag a run if less than this is left after the neighbour
 TRIM = 0.10                      # trimmed mean: drop the lowest and highest 10 % of windows per phase
 ALPHA = 0.05
 # Pattern ("shape") measure: relative power across these bands, overall level removed (MFCC-like idea).
@@ -84,7 +102,8 @@ NULL_STEP_S = 1800               # a fake event every 30 minutes
 NULL_EDGE_H = 6.0                # fake events at least this far from the start and end of the run
 JUMP_PAD_H = 1.5                 # robustness: hours left out around single-channel jumps / before such a jump
 LATE_AFTER_H = 6.0               # robustness: the after phase starts this many hours after the event
-# Exploratory frequency sweep. Note: the DIY boards low-pass at about 21 Hz, so bands above 20 Hz carry little.
+# Exploratory frequency sweep. Note: the DIY boards' low-pass has half power at about 14 Hz and is about -6 dB at
+# 20 Hz (see box_filter_gain_db), so bands above 20 Hz carry little.
 SLOW_MAX_HZ = 0.5
 SLOW_BANDS = [(0.01, 0.03), (0.03, 0.1), (0.1, 0.5)]
 FAST_BANDS = [(0.5, 1.0), (1.0, 2.0), (2.0, 5.0), (5.0, 10.0), (10.0, 20.0), (20.0, 45.0), (55.0, 95.0)]
@@ -102,8 +121,9 @@ def band_name(b):
     return f"{b[0]:g}-{b[1]:g}"
 
 
-ALL_BANDS = list(dict.fromkeys([PRIMARY_BAND, SECONDARY_BAND] + SHAPE_BANDS + SWEEP_BANDS))
+ALL_BANDS = list(dict.fromkeys(LEVEL_BANDS + [PRIMARY_BAND, SECONDARY_BAND] + SHAPE_BANDS + SWEEP_BANDS))
 PRIM, SEC = band_name(PRIMARY_BAND), band_name(SECONDARY_BAND)
+LEVEL_NAMES = [band_name(b) for b in LEVEL_BANDS]
 
 
 def is_slow(b):
@@ -111,10 +131,14 @@ def is_slow(b):
 
 
 # ------------------------------------------------------------------ reading
-def find_files(data_dir):
-    """device -> sorted list of (start_epoch, path)."""
+def find_files(data_dirs):
+    """device -> sorted list of (start_epoch, path). Several folders may be given (e.g. two runs analysed
+    together); a device's files from all of them are merged (runs never overlap in time)."""
     out = {}
-    for p in Path(data_dir).rglob("*.wav"):
+    if isinstance(data_dirs, (str, Path)):
+        data_dirs = [data_dirs]
+    paths = [p for d in data_dirs for p in Path(d).rglob("*.wav")]
+    for p in paths:
         m = FILE_RE.match(p.name)
         if not m:
             continue
@@ -139,7 +163,9 @@ def read_wav(path):
 # Testrun 1 boxes filtered on the box and stored 100 Hz. From Testrun 2 the boxes store the RAW 400 Hz reading.
 # To make band powers mean the same thing in every run, raw files get the SAME chain in software, copied from the
 # firmware (biolingo/firmware/biolingo_field_wifi/biolingo_field_wifi.ino, branch feature/heart-mode, 100 Hz build):
-#   1. one-pole low-pass       y[n] = 0.25*x[n] + 0.75*y[n-1]           (LP_ALPHA = 0.25, "~21 Hz")
+#   1. one-pole low-pass       y[n] = 0.25*x[n] + 0.75*y[n-1]           (LP_ALPHA = 0.25; the firmware calls it
+#                              "~21 Hz", but together with the notch the whole chain halves power at about 14 Hz
+#                              and is about -6 dB at 20 Hz, computed from these constants with box_filter_gain_db)
 #   2. mains notch             moving average over 8 samples (one 50 Hz period at 400 Hz), nulls at 50, 100, 150 Hz
 #   3. 4x decimation           mean of each block of 4 samples -> 100 Hz
 # All three are causal, exactly as on the box (the box cannot look ahead). We copy the causal version on purpose:
@@ -156,6 +182,13 @@ def box_filter_coeffs():
     b_lp, a_lp = np.array([BOX_LP_ALPHA]), np.array([1.0, -(1.0 - BOX_LP_ALPHA)])
     b_ma = np.ones(BOX_RAW_FS // 50) / (BOX_RAW_FS // 50)
     return np.convolve(b_lp, b_ma), a_lp
+
+
+def box_filter_gain_db(freqs_hz):
+    """Gain of the whole box chain (low-pass + 50 Hz moving average) in dB at the given frequencies."""
+    b, a_ = box_filter_coeffs()
+    _, h = signal.freqz(b, a_, worN=np.asarray(freqs_hz, float), fs=BOX_RAW_FS)
+    return 20 * np.log10(np.maximum(np.abs(h), 1e-12))
 
 
 def apply_box_filter(x, fs):
@@ -184,9 +217,11 @@ def bin_features(t0, arr, fs, a):
     obs = ~np.isnan(arr)
     cov = float(obs.mean())
     out = {"t_epoch": t0, "fs": fs, "coverage": cov, "sat_frac": np.nan,
-           "std_mv": np.nan, "flag": "ok"}
+           "std_mv": np.nan, "dc_mv": np.nan, "p_noise": np.nan, "p_line50": np.nan, "flag": "ok"}
     for b in ALL_BANDS:
         out["p_" + band_name(b)] = np.nan
+    for n in LEVEL_NAMES:
+        out["pc_" + n] = np.nan
     if cov < a.min_coverage or obs.sum() < min(10 * fs, 0.5 * len(arr)):
         out["flag"] = "coverage"
         return out
@@ -197,7 +232,8 @@ def bin_features(t0, arr, fs, a):
         out["flag"] = "saturated"
         return out
     idx = np.arange(len(arr))
-    x = np.interp(idx, idx[obs], arr[obs]) / 10.0          # mV
+    x = np.interp(idx, idx[obs], arr[obs]) / 10.0          # mV (gaps up to 5 % filled by linear interpolation)
+    out["dc_mv"] = float(x.mean())                         # DC level: electrode/contact steps show up here
     x = x - x.mean()
     x_slow = x.copy()                                       # slow path: no filtering at all (see below)
     if a.box_notch and fs >= 200 and round(fs) % 50 == 0:   # optional: moving average over one 50 Hz period
@@ -232,21 +268,59 @@ def bin_features(t0, arr, fs, a):
                 m = (fs_ >= b[0]) & (fs_ <= b[1])
                 if m.sum() >= 2:
                     out["p_" + band_name(b)] = float(ps[m].sum() * dfs)
+    # noise index for 100 Hz runs (raw runs overwrite it with the raw 105-195 Hz floor in load_device)
+    m_noise = (f >= NOISE_100_HZ[0]) & (f <= NOISE_100_HZ[1]) & ~near_mains
+    if m_noise.sum() >= 2:
+        out["p_noise"] = float(np.mean(p[m_noise]))
+    # interference-line removal (robustness): bins sticking out more than LINE_SPIKE x their 9-bin running median
+    # are replaced by that median before summing the band
+    med = median_filter(p, size=9, mode="nearest")
+    pc = np.where(p > LINE_SPIKE * med, med, p)
+    for b in LEVEL_BANDS:
+        m = (f >= b[0]) & (f <= b[1]) & ~near_mains
+        if m.sum() >= 2:
+            out["pc_" + band_name(b)] = float(pc[m].sum() * df)
     out["std_mv"] = float(x.std())
     out["_psd"] = p.astype(np.float32)      # kept for the spectrograms
     out["_f"] = f.astype(np.float32)
     return out
 
 
+def raw_features(arr, fs):
+    """Noise index and 50 Hz mains pickup from the RAW (unfiltered) window, before the box filter.
+    noise = mean power density 105-195 Hz (no biology possible there; flat floor), leaving out +/-2 Hz around
+    100 and 150 Hz. line50 = power 49-51 Hz."""
+    obs = ~np.isnan(arr)
+    if obs.mean() < 0.5:
+        return np.nan, np.nan
+    idx = np.arange(len(arr))
+    x = np.interp(idx, idx[obs], arr[obs]) / 10.0
+    x = x - x.mean()
+    nper = min(int(round(4 * fs)), len(x))
+    f, p = signal.welch(x, fs=fs, window="hann", nperseg=nper, noverlap=nper // 2, detrend="constant")
+    m = (f >= NOISE_RAW_HZ[0]) & (f <= NOISE_RAW_HZ[1])
+    for c in NOISE_RAW_EXCL:
+        m &= np.abs(f - c) > 2.0
+    ml = (f >= 49.0) & (f <= 51.0)
+    df = float(f[1] - f[0])
+    return (float(np.mean(p[m])) if m.sum() >= 2 else np.nan,
+            float(p[ml].sum() * df) if ml.sum() >= 1 else np.nan)
+
+
 def load_device(files, a):
     """All windows of one device, aligned to a common epoch grid (window k covers k*bin ... (k+1)*bin)."""
     rows, buf, spectra, hold = [], {}, {}, {}
+    rbuf = {}                                            # raw 400 Hz windows (noise index, 50 Hz line)
     raw_rates = {}                                       # original sample rate -> number of files
     L = lambda fs: int(round(a.bin_seconds * fs))
 
     def finalize(b):
         arr, fs = buf.pop(b)
         row = bin_features(b * a.bin_seconds, arr, fs, a)
+        if b in rbuf:
+            rarr, rfs = rbuf.pop(b)
+            pn, pl = raw_features(rarr, rfs)
+            row["p_noise"], row["p_line50"] = pn, pl
         psd, fr = row.pop("_psd", None), row.pop("_f", None)
         if psd is not None:
             spectra[row["t_epoch"]] = psd
@@ -257,6 +331,21 @@ def load_device(files, a):
         fs, x = read_wav(path)
         fs_raw = fs
         if a.match_box_filter and fs == BOX_RAW_FS:      # raw file: apply the box's own chain, now 100 Hz
+            # keep the raw readings for the noise index and mains pickup (computed before the filter)
+            Lr = int(round(a.bin_seconds * fs))
+            i = 0
+            while i < len(x):
+                t = epoch + i / fs
+                b = int(np.floor(t / a.bin_seconds))
+                j = min(len(x), int(np.ceil(((b + 1) * a.bin_seconds - epoch) * fs)))
+                j = max(j, i + 1)
+                off = int(round((t - b * a.bin_seconds) * fs))
+                if b not in rbuf:
+                    rbuf[b] = [np.full(Lr, np.nan, np.float32), fs]
+                end = min(Lr, off + (j - i))
+                if end > off:
+                    rbuf[b][0][off:end] = x[i:i + (end - off)]
+                i = j
             xf, rail = apply_box_filter(x, fs)
             xf[rail] = RAIL_HI                           # keep rails visible to the saturation check
             x, fs = xf, BOX_OUT_FS
@@ -284,6 +373,7 @@ def load_device(files, a):
             i = j
     for b in sorted(buf):
         finalize(b)
+    rbuf.clear()
     df = pd.DataFrame(rows)
     df.attrs["raw_rates"] = raw_rates
     return df, spectra, hold.get("f")
@@ -416,7 +506,15 @@ def read_climate(path):
         sys.exit(f"climate file needs columns time, sensor, temp_c, humidity; missing {sorted(need - set(c.columns))}")
     c["t_epoch"] = to_epoch(c["time"])
     c["sensor"] = c["sensor"].astype(str).str.strip()
-    return c.sort_values("t_epoch")
+    c = c.sort_values(["sensor", "t_epoch"]).reset_index(drop=True)
+    # plausibility check: a single reading more than 5 C away from BOTH neighbours (same sensor) is a logger glitch
+    g = c.groupby("sensor")["temp_c"]
+    dp, dn = c["temp_c"] - g.shift(1), c["temp_c"] - g.shift(-1)
+    bad = (dp.abs() > CLIMATE_GLITCH_C) & (dn.abs() > CLIMATE_GLITCH_C) & (np.sign(dp) == np.sign(dn))
+    glitches = c[bad][["time", "sensor", "temp_c", "rh_pct"]].copy()
+    c = c[~bad].sort_values("t_epoch")
+    c.attrs["glitches"] = glitches
+    return c
 
 
 def climate_on_grid(clim, sensor, t_centers, col, max_gap_s=7200):
@@ -475,6 +573,7 @@ class Run:
         self.t = np.arange(i0, i1 + 1) * float(self.bin)
         self.hours = (self.t - self.start) / 3600
         self.L, self.P, self.ok, self.present = {}, {}, {}, {}
+        self.Lc, self.noise, self.dc, self.line50, self.sd = {}, {}, {}, {}, {}
         for cond in CONDS:
             g = W_run[W_run.condition == cond].drop_duplicates("t_epoch").set_index("t_epoch").reindex(self.t)
             self.present[cond] = len(W_run[W_run.condition == cond]) > 0
@@ -482,6 +581,13 @@ class Run:
             self.L[cond] = {b: np.log10(g["p_" + b].where(g["p_" + b] > 0).to_numpy(float))
                             for b in [band_name(x) for x in ALL_BANDS]}
             self.P[cond] = np.column_stack([g["p_" + band_name(b)].to_numpy(float) for b in SHAPE_BANDS])
+            lg = lambda col: np.log10(g[col].where(g[col] > 0).to_numpy(float)) if col in g else np.full(len(self.t), np.nan)
+            self.Lc[cond] = {n: lg("pc_" + n) for n in LEVEL_NAMES}        # interference lines removed
+            self.noise[cond] = lg("p_noise")                               # log10 noise index
+            self.line50[cond] = lg("p_line50")                             # log10 50 Hz pickup (raw runs only)
+            self.dc[cond] = g["dc_mv"].to_numpy(float) if "dc_mv" in g else np.full(len(self.t), np.nan)
+            self.sd[cond] = g["std_mv"].to_numpy(float) if "std_mv" in g else np.full(len(self.t), np.nan)
+            self.L[cond]["tilt"] = self.L[cond][band_name(TILT_BANDS[0])] - self.L[cond][band_name(TILT_BANDS[1])]
             for col in ("temp_c", "rh_pct"):
                 setattr(self, f"{col}_{cond}", g[col].to_numpy(float) if col in g else np.full(len(self.t), np.nan))
         chans = [c for c in CONDS if self.present[c]]
@@ -497,7 +603,7 @@ class Run:
         self.usable = self.qc_ok & ~m_ev & ~self.settle & ~self.near_nb
         self.min_n = max(int(3600 // self.bin), 3)                 # need at least one hour on each side
 
-    def phases(self, e, before_end=None, after_delay_h=0.0, extra=None, half=None, lo=None, hi=None):
+    def phases(self, e, before_end=None, after_delay_h=0.0, extra=None, half=None, lo=None, hi=None, W=None):
         """Masks of the before and after windows for an event at time e (real or fake).
         lo/hi limit both phases to a stretch of the run (used by the null so fake periods never contain the
         real event)."""
@@ -511,6 +617,9 @@ class Run:
             base = base & ~extra
         sb = base & (t_end <= (before_end if before_end is not None else e - self.ex))
         sa = base & (self.t >= e + self.ex + after_delay_h * 3600)
+        if W is not None:                     # equal windows of W hours each side (outside the +/- cut)
+            sb = sb & (self.t >= e - self.ex - W * 3600)
+            sa = sa & (t_end <= e + self.ex + W * 3600)
         if half in (1, 2):
             idx = np.where(sa)[0]
             keep = idx[: len(idx) // 2] if half == 1 else idx[len(idx) // 2:]
@@ -522,8 +631,12 @@ class Run:
 def channel_measures(R, cond, sb, sa, how):
     """Before/after changes for one channel. All on log10 band power, no dummy subtraction."""
     y = R.L[cond][PRIM]
-    out = {"level": summarise(y[sa], how) - summarise(y[sb], how),
-           "level_secondary": summarise(R.L[cond][SEC][sa], how) - summarise(R.L[cond][SEC][sb], how)}
+    chg = lambda v: summarise(v[sa], how) - summarise(v[sb], how)
+    out = {f"level_{n}": chg(R.L[cond][n]) for n in LEVEL_NAMES}
+    out["level"] = out[f"level_{PRIM}"]                 # alias kept for older scripts (2-5 Hz)
+    out["level_secondary"] = out[f"level_{SEC}"]        # alias (5-20 Hz)
+    out["tilt"] = chg(R.L[cond]["tilt"])
+    out["noise"] = chg(R.noise[cond])
 
     def slope(m):                         # trend: OLS slope of log power per hour
         v = m & np.isfinite(y)
@@ -548,11 +661,23 @@ def channel_measures(R, cond, sb, sa, how):
     return out
 
 
-MEASURES = ["level", "trend", "pattern", "level_secondary", "jumpiness"]
-SECONDARY = ["trend", "pattern", "level_secondary"]
-LABEL = {"level": f"level {PRIM} Hz (PRIMARY)", "trend": "trend change (slope per hour)",
-         "pattern": "pattern change (relative band powers 0.5-20 Hz)", "level_secondary": f"level {SEC} Hz",
-         "jumpiness": "jumpiness (exploratory)"}
+# Every measure is reported side by side (exploratory). The Holm family is the five measures that could show an
+# apple effect; the 5-20 Hz level (noise check), the noise index itself and jumpiness are descriptive.
+MEASURES = [f"level_{n}" for n in LEVEL_NAMES] + ["trend", "tilt", "pattern", "jumpiness", "noise",
+                                                  "level", "level_secondary"]
+FAMILY = [f"level_{LEVEL_NAMES[0]}", f"level_{LEVEL_NAMES[1]}", "trend", "tilt", "pattern"]
+SECONDARY = FAMILY                                       # kept name for older code
+REPORTED = [f"level_{n}" for n in LEVEL_NAMES] + ["trend", "tilt", "pattern", "jumpiness", "noise"]
+LABEL = {f"level_{LEVEL_NAMES[0]}": f"level {LEVEL_NAMES[0]} Hz (above the noise floor)",
+         f"level_{LEVEL_NAMES[1]}": f"level {LEVEL_NAMES[1]} Hz (pilot band, barely above the floor)",
+         f"level_{LEVEL_NAMES[2]}": f"level {LEVEL_NAMES[2]} Hz (noise check: at the boxes' noise floor)",
+         "trend": f"trend change ({PRIM} Hz slope per hour)",
+         "tilt": f"tilt change (log {band_name(TILT_BANDS[0])} minus log {band_name(TILT_BANDS[1])} Hz)",
+         "pattern": "pattern change (relative band powers 0.5-20 Hz, distance)",
+         "jumpiness": f"jumpiness ({PRIM} Hz, exploratory)",
+         "noise": "noise index (electronics/electrode floor; quality check)",
+         "level": f"level {PRIM} Hz", "level_secondary": f"level {SEC} Hz"}
+RATIO_MEASURES = {f"level_{n}" for n in LEVEL_NAMES} | {"tilt", "noise", "level", "level_secondary"}
 
 
 def run_measures(R, e, how="trimmed", **kw):
@@ -607,6 +732,312 @@ def null_percentile(null, obs):
     if len(v) == 0 or not np.isfinite(obs):
         return np.nan
     return float(100 * np.mean(v < obs))
+
+
+def bh(pvals):
+    """Benjamini-Hochberg adjusted p-values (NaN stays NaN). Used for the descriptive rows (robustness, sweep)."""
+    p = np.asarray(pvals, float)
+    adj = np.full(len(p), np.nan)
+    ok = np.where(np.isfinite(p))[0]
+    m = len(ok)
+    if m == 0:
+        return adj
+    order = ok[np.argsort(p[ok])][::-1]                 # largest first
+    prev = 1.0
+    for k, i in enumerate(order):
+        prev = min(prev, p[i] * m / (m - k))
+        adj[i] = prev
+    return adj
+
+
+def null_effect(null, obs):
+    """Effect size of a real delta against its fake-event null.
+    interval = obs - [97.5 %, 2.5 %] quantiles of (null - null mean): the spread seen by chance, put around the real
+    value (a 'null-based 95 % interval'). z = (obs - null mean) / null SD. p = two-sided rank p (see empirical_p);
+    at_min = p is the smallest this many fake times can give, 2 / (n + 1)."""
+    v = np.asarray(null, float)
+    v = v[np.isfinite(v)]
+    nan = {"null_mean": np.nan, "null_sd": np.nan, "lo": np.nan, "hi": np.nan, "z": np.nan, "p": np.nan,
+           "pct": np.nan, "n_fake": int(len(v)), "p_at_min": False}
+    if len(v) < 2 or not np.isfinite(obs):
+        return nan
+    mu, sd = float(v.mean()), float(v.std(ddof=1))
+    c = v - mu
+    p = empirical_p(v, obs)
+    return {"null_mean": mu, "null_sd": sd, "lo": float(obs - np.quantile(c, 0.975)),
+            "hi": float(obs - np.quantile(c, 0.025)), "z": (obs - mu) / sd if sd > 0 else np.nan, "p": p,
+            "pct": null_percentile(v, obs), "n_fake": int(len(v)), "p_at_min": bool(p <= 2.0 / (len(v) + 1) + 1e-12)}
+
+
+def fake_times(R, edge_h=NULL_EDGE_H, tod_of=None):
+    """Fake event times as in null_distribution: every NULL_STEP_S inside the real before phase and inside the
+    real after phase, at least edge_h from the ends of each. tod_of: keep only fakes within +/- 1 h of this time's
+    clock time (time-of-day matched null)."""
+    out = []
+    for lo, hi in ((R.start, R.nb), (R.nb, R.end)):
+        evs = np.arange(lo + edge_h * 3600, hi - edge_h * 3600 + 1, NULL_STEP_S)
+        if tod_of is not None:
+            d = (evs - tod_of) % 86400
+            evs = evs[np.minimum(d, 86400 - d) <= 3600]
+        out += [(e, lo, hi) for e in evs]
+    return out
+
+
+def did_simple(R, arrays, sb, sa, how):
+    """Test-minus-control before/after change of one per-window series (arrays: cond -> values)."""
+    if sb.sum() < R.min_n or sa.sum() < R.min_n:
+        return np.nan
+    ch = {c: summarise(arrays[c][sa], how) - summarise(arrays[c][sb], how) for c in ("test", "control")}
+    return ch["test"] - ch["control"]
+
+
+def check_with_null(R, arrays, how, kw=None, null_kw=None, edge_h=NULL_EDGE_H, tod=False, with_null=True):
+    """One robustness row: the real delta with these settings, and a fake-event null built the same way."""
+    kw = kw or {}
+    sb, sa = R.phases(R.nb, **kw)
+    obs = did_simple(R, arrays, sb, sa, how)
+    rec = {"delta": obs, "n_before": int(sb.sum()), "n_after": int(sa.sum())}
+    if with_null:
+        nk = kw if null_kw is None else null_kw
+        vals = [did_simple(R, arrays, *R.phases(e, lo=lo, hi=hi, **nk), how)
+                for e, lo, hi in fake_times(R, edge_h, R.nb if tod else None)]
+        rec.update(null_effect(vals, obs))
+    return rec
+
+
+def night_mask(t_epoch, bin_s, tz="Europe/Zurich", start_h=22, end_h=6):
+    """True for windows whose centre falls between 22:00 and 06:00 local time (fewer people, less handling)."""
+    h = pd.to_datetime(np.asarray(t_epoch) + bin_s / 2, unit="s", utc=True).tz_convert(tz).hour
+    return np.asarray((h >= start_h) | (h < end_h))
+
+
+def rolling_step(x, k):
+    """step[i] = median of x[i:i+k] minus median of x[i-k:i] (NaN where either side has under half its windows)."""
+    s = pd.Series(np.asarray(x, float))
+    mp = max(k // 2, 2)
+    prev = s.rolling(k, min_periods=mp).median().shift(1)
+    nxt = s[::-1].rolling(k, min_periods=mp).median()[::-1]
+    return (nxt - prev).to_numpy()
+
+
+def peaks_over(step, thr, min_sep):
+    """Indices where |step| > thr, keeping only the biggest within min_sep windows."""
+    cand = sorted(np.where(np.abs(np.nan_to_num(step)) > thr)[0], key=lambda i: -abs(step[i]))
+    keep = []
+    for i in cand:
+        if all(abs(i - j) >= min_sep for j in keep):
+            keep.append(i)
+    return sorted(keep)
+
+
+CONTACT_DC_MV = 3.0                 # DC step (60-s means, 30-min medians either side)
+CONTACT_NOISE = np.log10(1.5)       # noise-index step (log10)
+CONTACT_LINE50 = np.log10(3.0)      # 50 Hz pickup step (log10; raw 400 Hz runs only)
+CONTACT_SD_X = 10.0                 # a window's SD above 10x the channel's median SD
+CONTACT_HALF_MIN = 30               # half-width (min) of the medians, of 'explained', and of the robustness cut
+
+
+def detect_contact_events(R, run, events, event_ends, event_notes, event_kinds):
+    """Signs of electrode/contact trouble on each channel, found without the event log: a step in the DC level,
+    in the noise index or in the 50 Hz pickup, or a window far noisier than usual. Each is then matched against
+    the event log (+/- 30 min) and the neighbour time."""
+    k = max(int(round(CONTACT_HALF_MIN * 60 / R.bin)), 2)
+    rows = []
+    for c in CONDS:
+        if not R.present[c]:
+            continue
+        ok = R.ok[c]
+        crit = {"dc_mv": (np.where(ok, R.dc[c], np.nan), CONTACT_DC_MV),
+                "noise_log10": (np.where(ok, R.noise[c], np.nan), CONTACT_NOISE),
+                "line50_log10": (np.where(ok, R.line50[c], np.nan), CONTACT_LINE50)}
+        hits = []
+        for name, (x, thr) in crit.items():
+            if np.isfinite(x).sum() < 4 * k:
+                continue
+            st = rolling_step(x, k)
+            for i in peaks_over(st, thr, 2 * k):
+                hits.append((i, name, float(st[i])))
+        sd = np.where(ok, R.sd[c], np.nan)
+        if np.isfinite(sd).any():
+            med = np.nanmedian(sd)
+            big = np.where(np.nan_to_num(sd) > CONTACT_SD_X * med)[0]
+            grp = []
+            for i in big:
+                if grp and i - grp[-1][-1] <= k:
+                    grp[-1].append(i)
+                else:
+                    grp.append([i])
+            for g in grp:
+                hits.append((g[0], "sd_x_median", float(np.nanmax(sd[g]) / med)))
+        hits.sort()
+        merged = []                                  # one event per channel when criteria fire within 30 min
+        for i, name, val in hits:
+            if merged and i - merged[-1]["i_last"] <= k:
+                merged[-1]["i_last"] = i
+                merged[-1][name] = val if name not in merged[-1] or abs(val) > abs(merged[-1][name]) else merged[-1][name]
+            else:
+                merged.append({"i": i, "i_last": i, name: val})
+        for ev in merged:
+            t = R.t[ev["i"]]
+            why = ""
+            if abs(t - R.nb) <= R.ex + CONTACT_HALF_MIN * 60:
+                why = "neighbour added"
+            for e, e_end, nt, kd in zip(events, event_ends, event_notes, event_kinds):
+                if e - CONTACT_HALF_MIN * 60 - R.bin <= t <= e_end + CONTACT_HALF_MIN * 60 + R.bin:
+                    why = f"logged {kd or 'event'}: {nt}"[:90]
+                    break
+            if not why and t < R.start + 2 * 3600:
+                why = "settling time at the start"
+            rows.append({"run": run, "channel": c, "t_epoch": t,
+                         "time_utc": pd.to_datetime(t, unit="s", utc=True).strftime("%Y-%m-%d %H:%M"),
+                         "hours": (t - R.start) / 3600,
+                         "criteria": "+".join(n for n in ("dc_mv", "noise_log10", "line50_log10", "sd_x_median") if n in ev),
+                         "dc_step_mv": ev.get("dc_mv", np.nan), "noise_step_log10": ev.get("noise_log10", np.nan),
+                         "line50_step_log10": ev.get("line50_log10", np.nan), "sd_x_median": ev.get("sd_x_median", np.nan),
+                         "explained_by": why or "UNEXPLAINED"})
+    return rows
+
+
+SHIFT_GAP_S, SHIFT_SPAN_S, SHIFT_CLEAR_S = 20 * 60, 3 * 3600, 4 * 3600
+
+
+def shift_at(R, y, valid, e, e_end):
+    """Median of the 3 h after minus the 3 h before an event (skipping 20 min either side)."""
+    t_end = R.t + R.bin
+    b = valid & (t_end <= e - SHIFT_GAP_S) & (R.t >= e - SHIFT_GAP_S - SHIFT_SPAN_S)
+    a_ = valid & (R.t >= e_end + SHIFT_GAP_S) & (t_end <= e_end + SHIFT_GAP_S + SHIFT_SPAN_S)
+    need = SHIFT_SPAN_S / R.bin / 3
+    if b.sum() < need or a_.sum() < need:
+        return np.nan
+    return float(np.nanmedian(y[a_]) - np.nanmedian(y[b]))
+
+
+def event_shift_rows(R, run, events, event_ends, event_notes, event_kinds):
+    """How much each logged event (and the neighbour time) moved test minus control, compared with the same
+    statistic at ordinary times at least 4 h from any event."""
+    valid = R.qc_ok & ~R.settle
+    for e, ee in zip(events, event_ends):          # logged stretches (e.g. lost contact) never count as before/after
+        if ee > e + R.bin:
+            valid &= ~((R.t + R.bin > e) & (R.t < ee))
+    evs = [(R.nb, R.nb, "neighbour added (the real event)", "neighbour")]
+    evs += [(e, ee, nt, kd) for e, ee, nt, kd in zip(events, event_ends, event_notes, event_kinds)
+            if R.start <= e <= R.end and abs(e - R.nb) > 30 * 60]
+    all_ev = [(e, ee) for e, ee, _, _ in evs]
+    ords = [t for t in np.arange(R.start + 2 * 3600 + SHIFT_GAP_S + SHIFT_SPAN_S,
+                                 R.end - SHIFT_GAP_S - SHIFT_SPAN_S + 1, NULL_STEP_S)
+            if all(t < e - SHIFT_CLEAR_S or t > ee + SHIFT_CLEAR_S for e, ee in all_ev)]
+    series = {f"{n} Hz": {c: R.L[c][n] for c in CONDS if R.present[c]} for n in LEVEL_NAMES[:2]}
+    series["noise index"] = {c: R.noise[c] for c in CONDS if R.present[c]}
+    rows = []
+    for lab, arr in series.items():
+        if not (R.present["test"] and R.present["control"]):
+            continue
+        y = arr["test"] - arr["control"]
+        ordv = np.array([shift_at(R, y, valid, t, t) for t in ords])
+        ordv = ordv[np.isfinite(ordv)]
+        for e, ee, nt, kd in evs:
+            s = shift_at(R, y, valid, e, ee)
+            rec = {"run": run, "series": lab,
+                   "event_utc": pd.to_datetime(e, unit="s", utc=True).strftime("%Y-%m-%d %H:%M"),
+                   "kind": kd, "note": nt[:80], "shift_test_minus_control": s, "ratio": 10 ** s if np.isfinite(s) else np.nan}
+            for c in CONDS:
+                rec[f"shift_{c}"] = shift_at(R, arr[c], valid, e, ee) if c in arr else np.nan
+            ef = null_effect(ordv, s)
+            rec.update({"ordinary_mean": ef["null_mean"], "ordinary_sd": ef["null_sd"], "z": ef["z"],
+                        "p_vs_ordinary": ef["p"], "n_ordinary": ef["n_fake"]})
+            rows.append(rec)
+    return rows
+
+
+def tc_series(R, band, valid):
+    return np.where(valid, R.L["test"][band] - R.L["control"][band], np.nan)
+
+
+def changepoint_rows(R, run, events, event_notes, band=None):
+    """Change points in 30-min medians of test minus control (2-5 Hz), found without being told the event time.
+    PELT with the reviewers' penalty 2 log(n) sigma^2 x 4 (sigma = robust SD of 30-min differences / sqrt 2), and
+    binary segmentation with the 4 biggest breaks."""
+    try:
+        import ruptures as rpt
+    except ImportError:
+        return [{"run": run, "method": "ruptures not installed"}]
+    band = band or PRIM
+    valid = R.qc_ok & ~R.near_event & ~R.settle
+    y = tc_series(R, band, valid)
+    s = pd.Series(y, index=R.t).groupby((R.t // 1800) * 1800).median().dropna()
+    if len(s) < 24:
+        return []
+    v = s.to_numpy().reshape(-1, 1)
+    sig = np.median(np.abs(np.diff(s.to_numpy()))) / 0.6745 / np.sqrt(2)
+    found = {"PELT": rpt.Pelt(model="l2", min_size=6).fit(v).predict(pen=2 * np.log(len(s)) * sig ** 2 * 4)[:-1],
+             "BinSeg top 4": rpt.Binseg(model="l2", min_size=6).fit(v).predict(n_bkps=4)[:-1]}
+    marks = [(R.nb, "neighbour added")] + list(zip(events, event_notes))
+    rows = []
+    for meth, bk in found.items():
+        edges = [0] + list(bk) + [len(s)]
+        for j, b in enumerate(bk):
+            t = s.index[b]
+            near = min(marks, key=lambda m: abs(m[0] - t))
+            rows.append({"run": run, "band_hz": band, "method": meth,
+                         "time_utc": pd.to_datetime(t, unit="s", utc=True).strftime("%Y-%m-%d %H:%M"),
+                         "hours": (t - R.start) / 3600,
+                         "step_log10": float(np.median(v[b:edges[j + 2]]) - np.median(v[edges[j]:b])),
+                         "nearest_logged": near[1][:70],
+                         "hours_from_nearest": (t - near[0]) / 3600})
+    return rows
+
+
+def divergence_rows(R, run, band):
+    """Hourly test minus control after the neighbour, its cumulative shift from the before level, and whether
+    the 3-h rolling value leaves the range the before phase showed (2.5-97.5 %)."""
+    valid = R.qc_ok & ~R.near_event & ~R.settle
+    y = tc_series(R, band, valid)
+    h = pd.Series(y, index=R.t).groupby((R.t // 3600) * 3600).median()
+    h = h.reindex(np.arange(h.index.min(), h.index.max() + 1, 3600.0))
+    hrs = (h.index.to_numpy() - R.nb) / 3600
+    bef = (hrs <= -2) & (h.index.to_numpy() >= R.start + 2 * 3600)      # hours ending >= 1 h before the event
+    aft = hrs >= 1                                                         # hours starting >= 1 h after it
+    # 3-h trailing mean, computed separately inside each phase so no value mixes before and after
+    roll = h.where(bef).rolling(3, min_periods=2).mean().where(bef).combine_first(
+        h.where(aft).rolling(3, min_periods=2).mean())
+    if np.isfinite(roll[bef]).sum() < 6:
+        return [], np.nan
+    lo, hi = np.nanpercentile(roll[bef], [2.5, 97.5])
+    base = float(np.nanmedian(h[bef]))
+    out_ = (roll < lo) | (roll > hi)
+    rows, cum, t_div = [], 0.0, np.nan
+    idx = np.where(aft)[0]
+    for k_, i in enumerate(idx):
+        if np.isfinite(h.iloc[i]):
+            cum += float(h.iloc[i] - base)
+        if np.isnan(t_div) and all(i + d < len(h) and bool(out_.iloc[i + d]) and np.isfinite(roll.iloc[i + d])
+                                   for d in range(3)):
+            t_div = hrs[i]
+        rows.append({"run": run, "band_hz": band, "hours_since_neighbour": hrs[i],
+                     "time_utc": pd.to_datetime(h.index[i], unit="s", utc=True).strftime("%Y-%m-%d %H:%M"),
+                     "tc_hourly": h.iloc[i], "tc_rolling_3h": roll.iloc[i], "before_lo": lo, "before_hi": hi,
+                     "outside_before_range": bool(out_.iloc[i]) and np.isfinite(roll.iloc[i]),
+                     "cum_shift_log10_hours": cum})
+    return rows, t_div
+
+
+def across_runs_text(vals, label):
+    """Equal weight per run; t-interval only from 3 runs; exact sign-flip test with its floor."""
+    v = np.asarray(vals, float)
+    v = v[np.isfinite(v)]
+    n = len(v)
+    if n == 0:
+        return f"  {label}: no runs"
+    s = run_level(v)
+    txt = f"  {label}: n = {n}   mean {s['mean']:+.3f}   per run " + ", ".join(f"{x:+.3f}" for x in v)
+    if n >= 3:
+        txt += f"   95% t-CI [{s['ci_lo']:+.3f}, {s['ci_hi']:+.3f}]"
+    if n >= 2:
+        p, pmin = sign_flip(v)
+        txt += f"   sign-flip p {p:.2f} (smallest possible {pmin:.2f})"
+        txt += "   runs agree in sign" if (np.all(v > 0) or np.all(v < 0)) else "   runs DISAGREE in sign"
+        txt += f", spread {v.max() - v.min():.3f}"
+    return txt
 
 
 # ------------------------------------------------------------- spectrograms
@@ -667,10 +1098,15 @@ def plot_spectrogram(run, drows, spectra, freqs, a, out, plt):
 # ---------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", required=True)
+    ap.add_argument("--data", required=True, nargs="+", help="one or more data folders (several = runs together)")
     ap.add_argument("--design", required=True)
     ap.add_argument("--out", default="results")
-    ap.add_argument("--events", default=None)
+    ap.add_argument("--events", default=None, nargs="+",
+                    help="one or more event CSVs: time, optional end, note, kind (handling/restart/contact/touch/note)")
+    ap.add_argument("--version-label", default="", help="written into effects.csv etc. (e.g. run1_full)")
+    ap.add_argument("--full-run", dest="segment_rule", action="store_false", default=True,
+                    help="do NOT apply the segment rule (by default the after phase ends at the first logged "
+                         "restart or contact event)")
     ap.add_argument("--bin-seconds", type=int, default=60, help="window length in seconds (old default: 300)")
     ap.add_argument("--stat", choices=["trimmed", "mean", "median"], default="trimmed",
                     help="one number per phase: 10-90%% trimmed mean (default), mean (old default) or median")
@@ -692,7 +1128,7 @@ def main():
                     help="analyse raw 400 Hz files as they are (band powers then differ from 100 Hz runs)")
     ap.add_argument("--blind", action="store_true",
                     help="data-quality outputs only: full results go to <out>/sealed/ and <out>/results_sealed.json "
-                         "and are not printed. Use this for confirmatory runs before the plan is locked.")
+                         "and are not printed. Use this before the team has agreed what to look at.")
     ap.add_argument("--climate", default=None, help="CSV: time, sensor, temp_c, humidity")
     ap.add_argument("--weights", default=None, help="CSV: run, role, weight_start_g, weight_end_g")
     ap.add_argument("--min-coverage", type=float, default=0.95)
@@ -708,7 +1144,7 @@ def main():
 
 def blind_run(a):
     """--blind: run the full analysis into <out>/sealed/ with its console output captured (not shown), then
-    print and write ONLY data-quality information. The outcome stays sealed until the plan is locked."""
+    print and write ONLY data-quality information. The outcome stays sealed until the team opens it."""
     import contextlib
     import io
     import json
@@ -727,7 +1163,7 @@ def blind_run(a):
     rates = pd.read_csv(sealed / "sample_rates.csv")
     lines = []
     P = lines.append
-    P("BLIND DATA-QUALITY REPORT (outcome sealed in sealed/ and results_sealed.json; do not open before locking)")
+    P("BLIND DATA-QUALITY REPORT (outcome sealed in sealed/ and results_sealed.json; open only when the team agrees)")
     P("")
     P("Files per original sample rate (raw 400 Hz files get the box filter and become 100 Hz):")
     P(rates.to_string(index=False))
@@ -768,13 +1204,20 @@ def analyse(a):
     out.mkdir(parents=True, exist_ok=True)
     design = read_design(a.design)
     files = find_files(a.data)
-    events, event_ends, event_notes = [], [], []
+    events, event_ends, event_notes, event_kinds = [], [], [], []
     if a.events:
-        ev = pd.read_csv(a.events)
-        events = list(to_epoch(ev["time"]))
+        ev = pd.concat([pd.read_csv(f) for f in a.events], ignore_index=True)
+        ev["t_"] = to_epoch(ev["time"])
+        ev = ev.sort_values("t_").reset_index(drop=True)
+        events = list(ev["t_"])
         ends = list(to_epoch(ev["end"])) if "end" in ev.columns else [np.nan] * len(events)
         event_ends = [e if pd.isna(x) else x for e, x in zip(events, ends)]   # point events: end = time
         event_notes = list(ev["note"].fillna("")) if "note" in ev.columns else [""] * len(events)
+        event_kinds = (list(ev["kind"].fillna("").astype(str).str.strip().str.lower()) if "kind" in ev.columns
+                       else [""] * len(events))
+        if a.segment_rule and "kind" not in ev.columns:
+            print("NOTE: the events file has no 'kind' column, so the segment rule cannot find restarts or "
+                  "contact problems; the full run is used.", file=sys.stderr)
     clim = read_climate(a.climate) if a.climate else None
 
     # 1. features per device
@@ -814,9 +1257,15 @@ def analyse(a):
     for n in names:
         W["log_" + n] = np.log10(W["p_" + n].where(W["p_" + n] > 0))
     W["log_main"] = W["log_" + PRIM]
+    W["log_tilt"] = W["log_" + band_name(TILT_BANDS[0])] - W["log_" + band_name(TILT_BANDS[1])]
+    W["log_noise"] = np.log10(W["p_noise"].where(W["p_noise"] > 0))      # noise index (see NOISE_* above)
+    W["log_line50"] = np.log10(W["p_line50"].where(W["p_line50"] > 0))
+    for n in LEVEL_NAMES:
+        W["log_clean_" + n] = np.log10(W["pc_" + n].where(W["pc_" + n] > 0))
 
     # 3. per run: arrays, phases, measures, null, jumps, robustness
     runs, phase_parts, drop_rows, jrows, nulls, robust_rows, S_rows = {}, [], [], [], {}, [], []
+    eff_rows, contact_rows, shift_rows, cp_rows, div_rows = [], [], [], [], []
     for run in sorted(design["run"].unique()):
         drows = design[design.run == run]
         rrow = drows.iloc[0].copy()
@@ -830,7 +1279,20 @@ def analyse(a):
             print(f"NOTE: run {run}: channel start/end times differ; the run is cut to "
                   f"{pd.to_datetime(rrow['start'], unit='s', utc=True):%Y-%m-%d %H:%M}–"
                   f"{pd.to_datetime(rrow['end'], unit='s', utc=True):%Y-%m-%d %H:%M} UTC on all channels.")
+        seg_note = "full run"
+        if a.segment_rule:
+            stops = [e for e, kd in zip(events, event_kinds)
+                     if kd in SEGMENT_KINDS and rrow["nb"] + a.exclude_event_hours * 3600 < e < rrow["end"]]
+            if stops:
+                rrow["end"] = float(np.floor(min(stops) / a.bin_seconds) * a.bin_seconds)
+                seg_note = ("segment rule: after phase ends at the first logged restart/contact event, "
+                            f"{pd.to_datetime(min(stops), unit='s', utc=True):%d %b %H:%M} UTC")
+            else:
+                seg_note = "segment rule: no logged restart/contact event between the neighbour and the run's end"
+        after_h = (rrow["end"] - rrow["nb"]) / 3600 - a.exclude_event_hours
+        seg_flag = after_h < SEGMENT_MIN_AFTER_H
         R = Run(W[W.run == run], rrow, a, events, event_ends)
+        R.seg_note, R.seg_flag, R.after_h = seg_note, seg_flag, after_h
         runs[run] = R
         sb, sa = R.phases(R.nb)
         phase = np.where(sb, "before", np.where(sa, "after", "excluded"))
@@ -914,7 +1376,38 @@ def analyse(a):
             adj = holm([rec[f"null_p_{m}"] for m in SECONDARY])
             for m, p in zip(SECONDARY, adj):
                 rec[f"null_p_holm_{m}"] = p
-        # pre-specified robustness checks (primary measure)
+        rec["segment"] = R.seg_note
+        rec["after_hours"] = round(R.after_h, 1)
+        rec["short_after_flag"] = bool(R.seg_flag)
+        # effect sizes for every measure, side by side
+        for m in REPORTED:
+            ef = null_effect(nulls[run][m] if run in nulls and len(nulls[run]) else [], did[m]) \
+                if not a.no_null else null_effect([], did[m])
+            eff_rows.append({"run": run, "version": a.version_label, "measure": m, "label": LABEL[m],
+                             "role": ("family" if m in FAMILY else "noise check" if m in (f"level_{LEVEL_NAMES[2]}", "noise")
+                                      else "exploratory"),
+                             "delta": did[m], "ratio": 10 ** did[m] if m in RATIO_MEASURES and np.isfinite(did[m]) else np.nan,
+                             "lo": ef["lo"], "hi": ef["hi"], "z": ef["z"], "p": ef["p"],
+                             "p_holm": rec.get(f"null_p_holm_{m}", np.nan) if m in FAMILY else np.nan,
+                             "null_mean": ef["null_mean"], "null_sd": ef["null_sd"], "n_fake": ef["n_fake"],
+                             "percentile": ef["pct"], "p_at_min": ef["p_at_min"],
+                             "control_change": ch.get("control", {}).get(m, np.nan),
+                             "test_change": ch.get("test", {}).get(m, np.nan),
+                             "dummy_change": ch.get("dummy", {}).get(m, np.nan)})
+        # contact/electrode events found in the signal itself (no event log needed)
+        crow = detect_contact_events(R, run, events, event_ends, event_notes, event_kinds)
+        contact_rows += crow
+        unexpl = [c_["t_epoch"] for c_ in crow if c_["explained_by"] == "UNEXPLAINED" and c_["channel"] != "dummy"]
+        cmask = np.zeros(len(R.t), bool)
+        for tc_ in unexpl:
+            cmask |= (R.t + R.bin > tc_ - CONTACT_HALF_MIN * 60) & (R.t < tc_ + CONTACT_HALF_MIN * 60)
+        shift_rows += event_shift_rows(R, run, events, event_ends, event_notes, event_kinds)
+        cp_rows += changepoint_rows(R, run, events, event_notes)
+        for n in LEVEL_NAMES[:2]:
+            dr, tdiv = divergence_rows(R, run, n)
+            div_rows += dr
+            rec[f"divergence_h_{n}"] = tdiv
+        # robustness checks, each with its own fake-event null built the same way
         single = J[(J.run == run) & (J.kind == "jump") & (J.channel != "dummy") & (J.explained_by == "UNEXPLAINED")
                    & (J.seen_elsewhere == "this channel only")] if len(J) else pd.DataFrame()
         pad = JUMP_PAD_H * 3600
@@ -923,31 +1416,67 @@ def analyse(a):
         extra = np.zeros(len(R.t), bool)
         for tj in (single.t_epoch if len(single) else []):
             extra |= (R.t + R.bin > tj - pad) & (R.t < tj + pad)
-        checks = [("main: trimmed mean (as above)", {}, a.stat),
-                  ("plain mean (old default)", {}, "mean"),
-                  ("median instead of trimmed mean", {}, "median"),
-                  ("first half of the after phase", {"half": 1}, a.stat),
-                  ("second half of the after phase", {"half": 2}, a.stat),
-                  (f"after phase starts {LATE_AFTER_H:g} h after the event", {"after_delay_h": LATE_AFTER_H}, a.stat)]
-        if len(before_jumps):
-            tj = before_jumps.t_epoch.max()
-            lab = pd.to_datetime(tj, unit="s", utc=True).strftime("%d %b %H:%M UTC")
-            checks.append((f"before ends {JUMP_PAD_H:g} h before the last single-channel jump ({lab})",
-                           {"before_end": tj - pad}, a.stat))
-        else:
-            checks.append(("before ends before the last single-channel jump: no such jump, same as main",
-                           {}, a.stat))
-        checks.append((f"+/-{JUMP_PAD_H:g} h around {len(single)} single-channel jump(s) left out",
-                       {"extra": extra}, a.stat))
-        for lab, kw, how in checks:
-            d_, _, (nb2, na2) = run_measures(R, R.nb, how, **kw)
-            robust_rows.append({"run": run, "check": lab, "delta": d_["level"], "ratio": 10 ** d_["level"],
-                                "n_before": nb2, "n_after": na2})
+        night = night_mask(R.t, R.bin)
+        ex_h = a.exclude_event_hours
+        for n in LEVEL_NAMES[:2]:
+            lev = {c: R.L[c][n] for c in ("test", "control")}
+            checks = [("main: trimmed mean (as above)", lev, {}, a.stat, {}, ""),
+                      ("plain mean (old default)", lev, {}, "mean", {}, ""),
+                      ("median instead of trimmed mean", lev, {}, "median", {}, ""),
+                      ("first half of the after phase", lev, {"half": 1}, a.stat, {}, ""),
+                      ("second half of the after phase", lev, {"half": 2}, a.stat, {}, ""),
+                      (f"after phase starts {LATE_AFTER_H:g} h after the event", lev,
+                       {"after_delay_h": LATE_AFTER_H}, a.stat, {}, "")]
+            if len(before_jumps):
+                tj = before_jumps.t_epoch.max()
+                lab = pd.to_datetime(tj, unit="s", utc=True).strftime("%d %b %H:%M UTC")
+                checks.append((f"before ends {JUMP_PAD_H:g} h before the last single-channel jump ({lab})", lev,
+                               {"before_end": tj - pad}, a.stat, {"null_kw": {}},
+                               "null as main (a fixed cut time cannot move with the fake events)"))
+            checks += [(f"+/-{JUMP_PAD_H:g} h around {len(single)} single-channel jump(s) left out", lev,
+                        {"extra": extra}, a.stat, {}, ""),
+                       ("equal 12 h windows either side", lev, {"W": 12}, a.stat, {"edge_h": 12 + ex_h}, ""),
+                       ("night only (22-06 Europe/Zurich)", lev, {"extra": ~night}, a.stat, {}, ""),
+                       ("band divided by the noise index", {c: R.L[c][n] - R.noise[c] for c in ("test", "control")},
+                        {}, a.stat, {}, ""),
+                       ("interference lines removed", {c: R.Lc[c][n] for c in ("test", "control")}, {}, a.stat, {}, ""),
+                       ("fake events at the same clock time (+/- 1 h)", lev, {}, a.stat, {"tod": True}, ""),
+                       (f"+/-{CONTACT_HALF_MIN} min around {len(unexpl)} unexplained contact event(s) left out", lev,
+                        {"extra": cmask}, a.stat, {}, "")]
+            for lab, arr, kw, how, nkw, note in checks:
+                r_ = check_with_null(R, arr, how, kw, with_null=not a.no_null, **nkw)
+                if lab.startswith("equal 12 h") and r_.get("n_fake", 99) < 60:
+                    note = f"only {r_.get('n_fake')} fake times fit (fewer than 60): a rough guide"
+                if lab.startswith("fake events at the same clock time"):
+                    note = f"{r_.get('n_fake')} fake times"
+                robust_rows.append({"run": run, "version": a.version_label, "band_hz": n, "check": lab,
+                                    "delta": r_["delta"], "ratio": 10 ** r_["delta"],
+                                    "n_before": r_["n_before"], "n_after": r_["n_after"],
+                                    **{k_: r_.get(k_, np.nan) for k_ in ("lo", "hi", "z", "p", "null_mean", "null_sd",
+                                                                          "n_fake")},
+                                    "note": note})
         S_rows.append(rec)
     S = pd.DataFrame(S_rows)
     S.to_csv(out / "runs_summary.csv", index=False)
     RB = pd.DataFrame(robust_rows)
+    if len(RB):
+        RB["p_bh"] = np.nan
+        for _, gi in RB.groupby(["run", "band_hz"]).groups.items():
+            RB.loc[gi, "p_bh"] = bh(RB.loc[gi, "p"])
     RB.to_csv(out / "robustness.csv", index=False)
+    EF = pd.DataFrame(eff_rows)
+    EF.to_csv(out / "effects.csv", index=False)
+    CE = pd.DataFrame(contact_rows)
+    if len(CE):
+        CE = CE.drop(columns="t_epoch")
+    CE.to_csv(out / "contact_events.csv", index=False)
+    ES = pd.DataFrame(shift_rows)
+    ES.to_csv(out / "event_shifts.csv", index=False)
+    CP = pd.DataFrame(cp_rows)
+    CP.to_csv(out / "changepoints.csv", index=False)
+    DV = pd.DataFrame(div_rows)
+    DV.to_csv(out / "divergence.csv", index=False)
+    glitches = clim.attrs.get("glitches", pd.DataFrame()) if clim is not None else pd.DataFrame()
     D = pd.DataFrame(drop_rows)
     D["share_clean"] = ((D.expected_windows - D.never_recorded - D.dropped_gaps - D.dropped_saturated)
                         / D.expected_windows.replace(0, np.nan)).round(2)
@@ -956,7 +1485,7 @@ def analyse(a):
     PH = pd.concat(phase_parts, ignore_index=True)
     W = W.merge(PH, on=["run", "t_epoch"], how="left")
     W["phase"] = W["phase"].fillna("excluded")
-    W.drop(columns=[c for c in W.columns if c.startswith("p_")]).to_csv(out / "windows.csv", index=False)
+    W.drop(columns=[c for c in W.columns if c.startswith(("p_", "pc_"))]).to_csv(out / "windows.csv", index=False)
 
     # exploratory sweep: level change (same statistic, no dummy subtraction) in every band
     sweep_names = [band_name(b) for b in SWEEP_BANDS if not is_slow(b) or b in a.slow_bands_used]
@@ -966,8 +1495,18 @@ def analyse(a):
         for n in sweep_names:
             dc = summarise(R.L["control"][n][sa], a.stat) - summarise(R.L["control"][n][sb], a.stat)
             dt = summarise(R.L["test"][n][sa], a.stat) - summarise(R.L["test"][n][sb], a.stat)
-            sw_rows.append({"run": run, "band_hz": n, "control": dc, "test": dt, "did": dt - dc})
+            rr_ = {"run": run, "band_hz": n, "control": dc, "test": dt, "did": dt - dc}
+            if not a.no_null:
+                ck = check_with_null(R, {c: R.L[c][n] for c in ("test", "control")}, a.stat)
+                rr_.update({"p_fake": ck["p"], "null_mean": ck["null_mean"], "lo": ck["lo"], "hi": ck["hi"],
+                            "z": ck["z"]})
+            sw_rows.append(rr_)
     SWr = pd.DataFrame(sw_rows)
+    if "p_fake" in SWr:
+        SWr["p_bh"] = np.nan
+        for _, gi in SWr.groupby("run").groups.items():
+            SWr.loc[gi, "p_bh"] = bh(SWr.loc[gi, "p_fake"])
+    SWr.assign(version=a.version_label).to_csv(out / "sweep_per_run.csv", index=False)
     sw = []
     for n in sweep_names:
         v = SWr[SWr.band_hz == n]["did"]
@@ -982,7 +1521,7 @@ def analyse(a):
     # 4. report
     lines = []
     P = lines.append
-    P("COINs Team 2 apple experiment: analysis report (analysis plan v1)")
+    P("COINs Team 2 apple experiment: exploratory analysis report" + (f" [{a.version_label}]" if a.version_label else ""))
     P("=" * 72)
     P(f"Runs analysed: {len(S)}   window = {a.bin_seconds}s   statistic per phase = {a.stat}"
       f"{' (10-90 %)' if a.stat == 'trimmed' else ''}   Welch segment = {a.segment_s}s   high-pass = {a.highpass} Hz")
@@ -1004,34 +1543,44 @@ def analyse(a):
     P("  The dummy is NOT subtracted: in test minus control it cancels exactly, (T - D) - (C - D) = T - C.")
     P("  Its own change is shown as a quality check instead.")
     P("")
-    P(f"PRIMARY: level change in {PRIM} Hz, {a.stat} per phase   [locked: {PRIMARY_LOCKED_ON}]")
-    if PRIMARY_LOCKED_ON == "not locked yet":
-        P("  WARNING: the primary measure is not locked. Lock it before analysing the confirmatory runs.")
+    P("ALL MEASURES SIDE BY SIDE (exploratory: no single measure is 'the' outcome; also in effects.csv)")
+    P("  Bands in order: 0.5-2 Hz (clearly above the boxes' noise floor), 2-5 Hz (pilot band, close to the floor),")
+    P("  5-20 Hz (noise check: at the boxes' noise floor, so it follows the electronics, not the fruit).")
+    P("  interval = the real delta +/- the spread seen at fake event times (null-based 95 %); z = (delta - null mean)")
+    P("  / null SD; p = two-sided rank p among the fake times; Holm over the family (0.5-2, 2-5, trend, tilt, pattern).")
     for _, r in S.iterrows():
-        line = (f"  run {r['run']}:  control {r['control_level']:+.3f}   test {r['test_level']:+.3f}   "
-                f"delta {r['level']:+.3f} (x{10 ** r['level']:.2f})   dummy {r['dummy_level']:+.3f}")
-        if not a.no_null:
-            line += (f"   fake-time p = {r['null_p_level']:.3f} (null mean {r['null_mean_level']:+.3f},"
-                     f" SD {r['null_sd_level']:.3f}, real value above {r['null_pct_level']:.0f} % of {int(r['null_n'])} fake times)")
-        P(line)
+        P(f"  run {r['run']}  ({r['segment']}; after phase {r['after_hours']:.1f} h"
+          + (f"; WARNING: under {SEGMENT_MIN_AFTER_H:g} h left after the neighbour" if r['short_after_flag'] else "") + ")")
+        for _, e_ in EF[EF.run == r["run"]].iterrows():
+            ratio = f" (x{e_['ratio']:.2f})" if np.isfinite(e_["ratio"]) else ""
+            line = (f"    {e_['label']:<62s} test {e_['test_change']:+.3f}  control {e_['control_change']:+.3f}  "
+                    f"dummy {e_['dummy_change']:+.3f}  delta {e_['delta']:+.3f}{ratio}")
+            if not a.no_null and np.isfinite(e_["p"]):
+                line += (f"  interval [{e_['lo']:+.3f}, {e_['hi']:+.3f}]  z {e_['z']:+.1f}  p {e_['p']:.3f}"
+                         + (" (smallest possible)" if e_["p_at_min"] else "")
+                         + (f"  Holm {e_['p_holm']:.3f}" if np.isfinite(e_["p_holm"]) else "")
+                         + f"  null mean {e_['null_mean']:+.3f}, above {e_['percentile']:.0f} % of {int(e_['n_fake'])}")
+            P(line)
     if not a.no_null:
-        P("  fake-time p = two-sided rank p: where the real delta falls among the fake ones (smaller tail x 2, +1")
-        P("  correction). The fake values need not be centred on 0, so read it with the null mean. Fake events are placed every")
-        P("  30 min inside the real before phase and inside the real after phase (each split on its own, >= 6 h from")
-        P("  its ends), so no fake period contains the real event. Fake periods are shorter than the real ones and")
-        P("  overlap heavily, so this is a rough guide, not a test. A single run is never confirmatory.")
-    prim = run_level(S["level"])
-    p_sf, p_min = sign_flip(S["level"])
-    P(f"  ACROSS RUNS: n = {prim['n']}   mean delta = {prim['mean']:+.3f} (x{10 ** prim['mean']:.2f} in power)")
-    if prim["n"] >= 2:
-        P(f"  95% CI [{prim['ci_lo']:+.3f}, {prim['ci_hi']:+.3f}]   sign-flip permutation p = {p_sf:.3f} "
-          f"(smallest possible with {prim['n']} runs: {p_min:.3f})   t-test p = {prim['p']:.3f}   d = {prim['dz']:.2f}")
-        if p_min > ALPHA:
-            P(f"  With {prim['n']} runs the sign-flip test cannot reach p < {ALPHA}: at least 6 runs are needed.")
-        else:
-            P(f"  Result: {'significant' if p_sf < ALPHA else 'not significant'} at alpha {ALPHA} (sign-flip test).")
-    else:
-        P("  Not enough runs for a test across runs (need at least 2; the sign-flip test needs 6 to reach p < 0.05).")
+        P("  Fake events are placed every 30 min inside the real before phase and inside the real after phase (each")
+        P("  split on its own, >= 6 h from its ends), so no fake period contains the real event. Fake periods are")
+        P("  shorter than the real ones and overlap heavily: p is a rough guide, and the smallest p possible is")
+        P("  2 / (fake times + 1). The fake values need not be centred on 0, so read p with the null mean.")
+        P("  A single run is never confirmatory.")
+    P("  trend = slope of log10 power per hour (after minus before); pattern = distance between the before and after")
+    P("  profiles of relative band power across 0.5-20 Hz (always >= 0 per apple); tilt = log 2-5 Hz minus log")
+    P("  10-20 Hz (a pure change in gain or contact cancels out); jumpiness = median step between neighbouring windows")
+    P("  (depends on the window length: exploratory); noise = the boxes' own noise floor (quality check: if it moves")
+    P("  as much as the bands, the change is in the electrodes or electronics, not the apple).")
+    P("")
+    P("ACROSS RUNS (equal weight per run; the run is the unit)")
+    for m in REPORTED:
+        P(across_runs_text(S[m], LABEL[m]))
+    if len(S) == 2:
+        P("  With 2 runs the exact sign-flip test cannot give p below 0.5, whatever the data: these lines describe,")
+        P("  they do not test. At least 6 runs are needed for p < 0.05 (realistically 8-12, given the run-to-run spread).")
+    elif len(S) < 2:
+        P("  One run: no test across runs is possible.")
     warn = []
     if len(J):
         bad = J[(J.kind == "jump") & (J.explained_by == "UNEXPLAINED") & (J.channel != "dummy")
@@ -1042,8 +1591,8 @@ def analyse(a):
                         "checks and SUDDEN LEVEL JUMPS below.")
     qc_bad = S[S["dummy_level"].abs() > a.dummy_qc]
     if len(qc_bad):
-        warn.append(f"the dummy itself changed by more than {a.dummy_qc:g} log10 in run(s) {list(qc_bad.run)}: "
-                    "something affected the whole setup or room. Report these runs with this warning.")
+        warn.append(f"the dummy itself changed by more than {a.dummy_qc:g} log10 ({PRIM} Hz) in run(s) "
+                    f"{list(qc_bad.run)}: something affected the whole setup or room.")
     if clim is not None:
         dT = (S["test_dtemp"] - S["control_dtemp"]).abs()
         dH = (S["test_drh"] - S["control_drh"]).abs()
@@ -1055,38 +1604,55 @@ def analyse(a):
     for w_ in warn:
         P("  WARNING: " + w_)
     P("")
-    P("SECONDARY MEASURES (pre-specified; test minus control, after vs before; Holm-adjusted over these three)")
-    for m in SECONDARY:
-        P(f"  {LABEL[m]}:")
-        for _, r in S.iterrows():
-            line = f"    run {r['run']}: control {r['control_' + m]:+.4f}   test {r['test_' + m]:+.4f}   delta {r[m]:+.4f}"
-            if not a.no_null:
-                line += (f"   fake-time p = {r['null_p_' + m]:.3f}, Holm {r['null_p_holm_' + m]:.3f}"
-                         f" (null SD {r['null_sd_' + m]:.4f})")
+    P("ROBUSTNESS CHECKS (level 0.5-2 and 2-5 Hz; each with its own fake-event null built the same way;")
+    P("  descriptive, p adjusted with Benjamini-Hochberg per run and band; also in robustness.csv)")
+    for (run, band), gg in RB.groupby(["run", "band_hz"], sort=False):
+        P(f"  run {run}, {band} Hz:")
+        for _, r in gg.iterrows():
+            line = f"    {r['check']:<66s} {r['delta']:+.3f} (x{r['ratio']:.2f})   windows {r['n_before']}/{r['n_after']}"
+            if np.isfinite(r.get("p", np.nan)):
+                line += (f"   [{r['lo']:+.3f}, {r['hi']:+.3f}]  p {r['p']:.3f}  BH {r['p_bh']:.3f}  "
+                         f"null mean {r['null_mean']:+.3f}")
+            if r["note"]:
+                line += f"   ({r['note']})"
             P(line)
-    if len(S) >= 2:
-        ps = [sign_flip(S[m])[0] for m in SECONDARY]
-        for m, p, ph in zip(SECONDARY, ps, holm(ps)):
-            s = run_level(S[m])
-            P(f"  across runs, {m}: mean {s['mean']:+.4f}   sign-flip p {p:.3f}   Holm {ph:.3f}")
-    P("  trend = slope of log10 power per hour (after minus before); pattern = distance between the before and after")
-    P("  profiles of relative band power across 0.5-20 Hz (overall level removed; always >= 0 per apple, so the")
-    P("  delta says whether the test apple's pattern moved more than the control's).")
-    P("")
-    P("EXPLORATORY: jumpiness (median size of the step between neighbouring windows, each apple on its own signal)")
-    for _, r in S.iterrows():
-        P(f"    run {r['run']}: control {r['control_jumpiness']:+.4f}   test {r['test_jumpiness']:+.4f}   "
-          f"delta {r['jumpiness']:+.4f}" + ("" if a.no_null else f"   fake-time p = {r['null_p_jumpiness']:.3f}"))
-    P("  Jumpiness depends strongly on the window length, so it is exploratory only.")
-    P("")
-    P(f"ROBUSTNESS CHECKS (pre-specified, primary measure; also in robustness.csv)")
-    for run in RB.run.unique():
-        P(f"  run {run}:")
-        for _, r in RB[RB.run == run].iterrows():
-            P(f"    {r['check']:<80s} {r['delta']:+.3f} (x{r['ratio']:.2f})   windows {r['n_before']}/{r['n_after']}")
     P("  If these disagree in sign or size with the main line, the result depends on a choice and is not robust.")
     P("")
-    P("EXPLORATORY FREQUENCY SWEEP (level change per band, same statistic; also in sweep.csv)")
+    P(f"CONTACT / ELECTRODE EVENTS FOUND IN THE SIGNAL (contact_events.csv): DC step > {CONTACT_DC_MV:g} mV, noise-index")
+    P(f"  step > x1.5, 50 Hz pickup step > x3 (raw runs only), or a window's SD > {CONTACT_SD_X:g}x the channel median;")
+    P(f"  30-min medians either side. 'Explained' = within {CONTACT_HALF_MIN} min of a logged event or the neighbour time.")
+    if len(CE):
+        P(CE.drop(columns=["hours"]).round(3).to_string(index=False))
+        nu = (CE.explained_by == "UNEXPLAINED").sum()
+        P(f"  {nu} unexplained. They are NOT removed from the main analysis; leaving them out is one robustness row.")
+    else:
+        P("  none found")
+    P("")
+    P("HOW MUCH EACH LOGGED EVENT MOVED TEST MINUS CONTROL (event_shifts.csv): median of the 3 h after minus the 3 h")
+    P("  before (20 min skipped either side), against the same statistic at ordinary times >= 4 h from any event.")
+    if len(ES):
+        P(ES[["run", "series", "event_utc", "kind", "shift_test_minus_control", "shift_test", "shift_control",
+              "z", "p_vs_ordinary", "n_ordinary", "note"]].round(3).to_string(index=False))
+    P("")
+    P(f"CHANGE POINTS IN TEST MINUS CONTROL ({PRIM} Hz, 30-min medians; found without the event time; changepoints.csv)")
+    if len(CP):
+        P(CP.round(2).to_string(index=False))
+    P("")
+    P("TIME TO DIVERGENCE (divergence.csv): first hour after the neighbour where the 3-h rolling test minus control")
+    P("  leaves the range the before phase showed (2.5-97.5 %) for at least 3 hours.")
+    for _, r in S.iterrows():
+        P(f"  run {r['run']}: " + ", ".join(
+            f"{n} Hz " + (f"{r[f'divergence_h_{n}']:.0f} h after" if np.isfinite(r[f"divergence_h_{n}"]) else "never")
+            for n in LEVEL_NAMES[:2]))
+    P("  The before range comes from one stretch of about two days, so 'leaving' it is common by chance too.")
+    P("")
+    n_cmp = (int(EF["p"].notna().sum()) + int(RB["p"].notna().sum() if "p" in RB else 0)
+             + int(SWr["p_fake"].notna().sum() if "p_fake" in SWr else 0) + int(ES["p_vs_ordinary"].notna().sum() if len(ES) else 0))
+    P(f"NUMBER OF COMPARISONS: {n_cmp} p-values in this report ({len(FAMILY)} per run in the Holm family; the rest are")
+    P("  descriptive). With this many, several small p-values are expected by chance alone.")
+    P("")
+    P("EXPLORATORY FREQUENCY SWEEP (level change per band, same statistic; sweep.csv, per run with fake-time p and")
+    P("  Benjamini-Hochberg p in sweep_per_run.csv)")
     if len(S) >= 2:
         P(f"  p = sign-flip test across runs; p_holm corrects for looking at {len(SW)} bands at once.")
     else:
@@ -1095,7 +1661,11 @@ def analyse(a):
     if len(S) >= 2:
         piv = piv.join(SW.set_index("band_hz")[["mean_diff", "p_signflip", "p_holm"]])
     P(piv.round(3).rename(columns=lambda c: f"run {c}" if not isinstance(c, str) else c).to_string())
-    P("  Bands above about 20 Hz carry little signal on the DIY boards (on-board low-pass ~21 Hz).")
+    if "p_fake" in SWr:
+        P("  per run, fake-time p (BH-adjusted):")
+        for _, r in SWr.iterrows():
+            P(f"    run {r['run']} {r['band_hz']:>10s} Hz: delta {r['did']:+.3f}  p {r['p_fake']:.3f}  BH {r['p_bh']:.3f}")
+    P("  The boxes' low-pass has half power at about 14 Hz and is about -6 dB at 20 Hz; bands above 20 Hz carry little.")
     P("")
     P(f"SUDDEN LEVEL JUMPS ({PRIM} Hz; a change of at least 0.15 in log10, about 1.4x, within one hour;"
       " a burst is undone within 3 hours)")
@@ -1116,6 +1686,9 @@ def analyse(a):
         P("")
     if clim is not None:
         P("TEMPERATURE AND HUMIDITY")
+        if len(glitches):
+            P(f"  {len(glitches)} logger reading(s) dropped as glitches (more than {CLIMATE_GLITCH_C:g} C from both neighbours):")
+            P("    " + glitches.to_string(index=False).replace("\n", "\n    "))
         for _, r in S.iterrows():
             dt = r["test_dtemp"] - r["control_dtemp"]
             dh = r["test_drh"] - r["control_drh"]
